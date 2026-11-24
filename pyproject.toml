@@ -1,0 +1,39 @@
+[project]
+name = "dolfinx_explicit"
+version = "0.1.0"
+description = "Explicit solid dynamics solver and Fortran Abaqus VUMAT bridge for FEniCSx/DOLFINx (MPI+OpenMP)."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [
+  { name = "Bhanu Pratap Sharma" }
+]
+
+keywords = [
+  "fenicsx",
+  "dolfinx",
+  "explicit-dynamics",
+  "vumat",
+  "computational-mechanics",
+  "finite-strain",
+  "openmp",
+  "mpi"
+]
+
+dependencies = [
+  "numpy",
+  "pandas",
+  "matplotlib",
+  "mpi4py",
+  "petsc4py",
+  "ufl",
+  "dolfinx==0.10.0"
+]
+
+[project.urls]
+Repository = "https://github.com/bhanups1991/dolfinx_explicit"
+"Academic Profile" = "https://sites.google.com/view/bpsharmaiitb"
+
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]

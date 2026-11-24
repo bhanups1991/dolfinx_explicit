@@ -1,0 +1,38 @@
+# Python
+*.py[cod]
+*.egg-info/
+__pycache__/
+.pytest_cache/
+
+# Compiled Fortran / shared libraries
+*.so
+*.o
+*.mod
+*.a
+
+# Solver & profiler outputs
+output/
+*.xdmf
+*.h5
+*.vtu
+*.pvtu
+*.pvd
+*.bp/
+*.prof
+*.pstats
+
+# Local notes & manuscript drafts
+paper/
+release_note.md
+
+# Editor
+.vscode/
+
+# Editor
+.vscode/
+
+# Parent-repo postprocessing & scripts (excluded for now)
+src/postprocessing/
+scripts/*
+!scripts/explicit.py
+TODO.md
