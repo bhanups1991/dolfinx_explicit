@@ -1,0 +1,218 @@
+"""
+Model-agnostic Python adapter for compiled Abaqus/Explicit Fortran VUMAT kernels.
+
+Call chain and data flow during each explicit time step:
+    1. ExplicitForceAssembler.update_stress_with_vumat()  [src/solvers/explicit_forces.py]
+           |  Passes: quadrature-point kinematics (straininc, F_n, F_{n+1}, U_n, U_{n+1}),
+           |          previous state (stressold, stateold, energies), density, and dt.
+           v
+    2. VUMATMaterialModel.stress_and_state_update()        [this module]
+           |  Adds:   material-specific PROPS vector and CMNAME string.
+           v
+    3. vumat_update_block()                                [src/materials/vumat_wrapper.py]
+           |  Copies: C-order NumPy arrays into persistent Fortran-order (order="F")
+           |          ctypes buffers and invokes libvumat.so via C ABI.
+           v
+    4. vumat_pywrap() -> VUMAT()                           [vumat_pywrap.f90 -> *.f]
+           |  Computes: updated Cauchy stress, state variables, and specific energies
+           |            in parallel across NBLOCK quadrature points (OpenMP).
+           v
+    Returns (stressnew, statenew, enerinternnew, enerinelasnew) back up to
+    ExplicitForceAssembler for PK1 pull-back and internal nodal force assembly.
+"""
+
+import numpy as np
+
+from materials.base import BaseMaterialModel
+from materials.vumat_wrapper import vumat_update_block
+
+
+class VUMATMaterialModel(BaseMaterialModel):
+    """
+    Generic constitutive adapter bridging the DOLFINx explicit solver to any
+    standard Abaqus/Explicit VUMAT subroutine.
+
+    This class does not evaluate constitutive equations in Python or UFL.
+    Its sole responsibility is to hold the VUMAT metadata (PROPS, NSTATEV,
+    CMNAME) and forward quadrature-point blocks to vumat_update_block().
+    """
+
+    def __init__(
+        self,
+        material,
+        props: np.ndarray,
+        nstatev: int,
+        cmname: str = "VUMAT_MAT",
+        ndim: int = 2,
+    ):
+        """
+        Called by:
+            Simulation setup scripts (e.g., scripts/explicit.py, tests, benchmarks)
+            or a model-specific factory method such as from_deshpande_fleck().
+
+        Information received:
+            material : MaterialConfig
+                High-level material dataclass (retains rho, E, nu for CFL/mass setup).
+            props : np.ndarray, shape (nprops,)
+                1D float64 array matching the exact PROPS(1:NPROPS) ordering expected
+                by the compiled Fortran VUMAT.
+            nstatev : int
+                Number of solution-dependent state variables (SDVs) per quadrature
+                point; used by ExplicitForceAssembler to size constitutive_state["statev"].
+            cmname : str
+                Material name forwarded as a null-terminated C string to vumat_pywrap.f90
+                and converted to CHARACTER*80 CMNAME for the Fortran VUMAT.
+            ndim : int
+                Spatial dimension of the finite element mesh (2 for 2D plane strain, 3 for 3D).
+        """
+        super().__init__(material)
+        self.material = material
+
+        # Ensure PROPS is a contiguous 1D float64 vector for zero-copy ctypes passing
+        self.props = np.ascontiguousarray(props, dtype=np.float64)
+        self.nstatev = int(nstatev)
+        self.cmname = str(cmname)
+        self.ndim = int(ndim)
+
+        # The Fortran VUMAT bridge always invokes VUMAT in 3D Voigt convention:
+        # 3 direct + 3 shear components = [xx, yy, zz, xy, yz, zx]
+        self.ndim_voigt = 6
+        self.nshr = 3
+
+    @classmethod
+    def from_deshpande_fleck(cls, material, ndim: int = 2) -> "VUMATMaterialModel":         # Returns a configured VUMATMaterialModel instance.
+        """
+        Factory constructor for the Deshpande-Fleck / Peric viscoplastic crushable
+        foam VUMAT (src/materials/vumat_df.f).
+
+        Called by:
+            Driver scripts, benchmarks, and unit tests using the crushable foam model.
+
+        Information exchanged:
+            Reads named scalar fields from MaterialConfig and packs them into the
+            17-element PROPS array expected by vumat_df.f, setting nstatev=24 and
+            cmname="AL_FOAM". Returns a configured VUMATMaterialModel instance.
+        """
+        props = np.array(
+            [
+                material.elas_mod,   # PROPS(1)  : Young's modulus E
+                material.elas_pr,    # PROPS(2)  : Elastic Poisson's ratio nu
+                material.plas_pr,    # PROPS(3)  : Plastic Poisson's ratio nu_p
+                material.alfa,       # PROPS(4)  : Deshpande-Fleck shape factor alpha
+                material.beta,       # PROPS(5)  : Hardening/flow scaling parameter beta
+                material.rate_mu,    # PROPS(6)  : Peric viscosity parameter mu
+                material.rate_eta,   # PROPS(7)  : Peric rate-sensitivity exponent eta
+                material.var_a,      # PROPS(8)  : Hardening constant A
+                material.var_b,      # PROPS(9)  : Hardening constant B
+                material.var_d,      # PROPS(10) : Hardening constant D
+                material.var_e,      # PROPS(11) : Hardening constant E
+                material.var_p,      # PROPS(12) : Hardening exponent p
+                material.c1,         # PROPS(13) : Auxiliary hardening constant c1
+                material.c2,         # PROPS(14) : Auxiliary hardening constant c2
+                material.c3,         # PROPS(15) : Auxiliary hardening constant c3
+                material.c4,         # PROPS(16) : Auxiliary hardening constant c4
+                material.c0,         # PROPS(17) : Initial yield stress / constant c0
+            ],
+            dtype=np.float64,
+        )
+        return cls(
+            material=material,
+            props=props,
+            nstatev=24,
+            cmname="AL_FOAM",
+            ndim=ndim,
+        )
+
+    def stress_and_state_update(
+        self,
+        straininc_voigt,
+        stressold_voigt,
+        stateold,
+        enerinternold,
+        enerinelasold,
+        density,
+        dt,
+        steptime=0.0,
+        totaltime=0.0,
+        coordmp=None,
+        tempold=None,
+        stretchold=None,
+        defgradold=None,
+        stretchnew=None,
+        defgradnew=None,
+        fieldold=None,
+        relspininc=None,
+    ):
+        """
+        Forward one block of NBLOCK quadrature points to the compiled Fortran VUMAT.
+
+        Called by:
+            ExplicitForceAssembler.update_stress_with_vumat() once per explicit time step.
+
+        Information received from ExplicitForceAssembler:
+            straininc_voigt : (nblock, 4 or 6)
+                Incremental strain (small-strain d_eps or Green-Naghdi co-rotational d_eps_hat).
+            stressold_voigt : (nblock, 4 or 6)
+                Cauchy stress at t_n (in the co-rotational frame when finite_strain=True).
+            stateold        : (nblock, nstatev)
+                Solution-dependent state variables at t_n.
+            enerinternold   : (nblock,)
+                Specific internal energy at t_n.
+            enerinelasold   : (nblock,)
+                Specific inelastic dissipation at t_n.
+            density         : (nblock,)
+                Material density at each quadrature point (rho_0 or current midpoint rho_0/J_mid).
+            dt, steptime, totaltime : float
+                Current time increment and step/total simulation times.
+            defgradold, defgradnew  : (nblock, 9), optional
+                Deformation gradients F_n and F_{n+1} packed in Abaqus 3D VUMAT order.
+            stretchold, stretchnew  : (nblock, 6), optional
+                Right stretch tensors U_n and U_{n+1} packed in Abaqus 3D VUMAT order.
+            coordmp, tempold, fieldold, relspininc : optional
+                Additional Abaqus VUMAT input fields (zero-filled in wrapper if omitted).
+
+        Information sent to vumat_wrapper.vumat_update_block():
+            All arguments above, augmented with self.props and self.cmname.
+
+        Information returned to ExplicitForceAssembler:
+            stressnew_voigt : (nblock, 6)       Updated Cauchy stress at t_{n+1}.
+            statenew        : (nblock, nstatev) Updated state variables at t_{n+1}.
+            enerinternnew   : (nblock,)         Updated specific internal energy at t_{n+1}.
+            enerinelasnew   : (nblock,)         Updated specific inelastic energy at t_{n+1}.
+            (Note: returned arrays are views into persistent buffers owned by vumat_wrapper;
+             ExplicitForceAssembler copies them into constitutive_state before the next step.)
+        """
+        return vumat_update_block(
+            props=self.props,
+            straininc=straininc_voigt,
+            stressold=stressold_voigt,
+            stateold=stateold,
+            enerinternold=enerinternold,
+            enerinelasold=enerinelasold,
+            density=density,
+            dt=dt,
+            steptime=steptime,
+            totaltime=totaltime,
+            cmname=self.cmname,
+            coordmp=coordmp,
+            tempold=tempold,
+            stretchold=stretchold,
+            defgradold=defgradold,
+            stretchnew=stretchnew,
+            defgradnew=defgradnew,
+            fieldold=fieldold,
+            relspininc=relspininc,
+        )
+
+    def stress(self, strain, state):
+        """
+        Not used by the VUMAT workflow; present only to satisfy BaseMaterialModel's
+        abstract interface (which originally targeted UFL-based constitutive laws).
+        """
+        raise NotImplementedError("VUMATMaterialModel uses stress_and_state_update().")
+
+    def update_state(self, strain, state, dt):
+        """
+        Not used by the VUMAT workflow; state variables are integrated inside Fortran VUMAT.
+        """
+        raise NotImplementedError("VUMATMaterialModel updates state inside VUMAT.")

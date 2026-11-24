@@ -59,9 +59,7 @@ dolfinx_explicit/
 │   │   ├── __init__.py
 │   │   ├── base.py
 │   │   ├── compile_vumat.sh
-│   │   ├── df_finite_strain.py
-│   │   ├── df_small_strain.py
-│   │   ├── von_mises_bilinear.py
+│   │   ├── vumat_material.py
 │   │   ├── vumat_profiled_latest.f
 │   │   ├── vumat_pywrap.f90
 │   │   └── vumat_wrapper.py

@@ -25,8 +25,7 @@ from preprocessing.config import (
                                     OutputConfig,
                                     SolverConfig
                                   )
-from materials.von_mises_bilinear import BilinearVonMisesModel
-from materials.df_small_strain import SmallStrainDFModel
+from materials.vumat_material import VUMATMaterialModel
 from solvers.explicit_forces import ExplicitForceAssembler
 from postprocessing.recorder import TimeHistoryRecorder
 from postprocessing.save_field_data import FieldDataSaver
@@ -94,7 +93,7 @@ class FoamPlaneStrainSimulationExplicit:
 
         # For now, use the bilinear von Mises placeholder or pure elastic model
         # self.material_model             = BilinearVonMisesModel(self.material)
-        self.material_model             = SmallStrainDFModel(self.material)
+        self.material_model             = VUMATMaterialModel.from_deshpande_fleck(self.material)
         self.load_pulse                 = LoadPulse(self.load_cfg)
         self.bc_builder                 = BoundaryConditionBuilder(self.domain, self.facet_tags, self.load_pulse)
 

@@ -1,172 +1,170 @@
+"""
+Low-level ctypes bridge between Python/NumPy and the compiled Fortran VUMAT library.
+
+Call chain and data flow during each explicit time step:
+    1. VUMATMaterialModel.stress_and_state_update()        [src/materials/vumat_material.py]
+           |  Passes: C-order NumPy arrays (straininc, stressold, stateold, energies,
+           |          density, optional finite-strain tensors), props, cmname, and dt.
+           v
+    2. vumat_update_block()                                [this module]
+           |  Looks up (or allocates once) a persistent _VUMATWorkspace keyed by
+           |  (nblock, nstatev, fieldv). Copies inputs in-place into pre-allocated
+           |  Fortran-contiguous (column-major, order="F") buffers and updates
+           |  ctypes scalar wrappers.
+           v
+    3. _lib.vumat_pywrap(...)                              [src/materials/vumat_pywrap.f90]
+           |  Receives raw C pointers via Fortran iso_c_binding, converts cmname
+           |  from a C string to CHARACTER*80, and calls the standard Abaqus VUMAT.
+           v
+    4. VUMAT(...)                                          [e.g., src/materials/vumat_df.f]
+           |  Integrates constitutive equations across K = 1..NBLOCK (OpenMP-parallel)
+           |  and writes results directly into the pre-allocated output buffers.
+           v
+    Returns views into the workspace output buffers (stressnew, statenew,
+    enerinternnew, enerinelasnew) back to VUMATMaterialModel -> ExplicitForceAssembler.
+"""
+
 import ctypes
 import os
 import time
 
 import numpy as np
 
-
 # ---------------------------------------------------------------------------
-# Load shared library
+# Shared library loading and C-ABI type declarations
 # ---------------------------------------------------------------------------
-
+# Loads libvumat.so (compiled from vumat_pywrap.f90 + user VUMAT .f with
+# -fdefault-real-8 -fdefault-double-8 so Fortran REAL matches numpy.float64).
 _lib_path = os.path.join(os.path.dirname(__file__), "libvumat.so")
 _lib = ctypes.CDLL(_lib_path)
 
 wp = np.float64
 
-
-# ---------------------------------------------------------------------------
-# ctypes declarations
-# ---------------------------------------------------------------------------
-
+# Pointer types matching Fortran iso_c_binding arguments in vumat_pywrap.f90:
+# - 2D arrays must be F_CONTIGUOUS (column-major) to match Fortran's memory layout.
+# - 1D vectors have identical C and Fortran layouts, so C_CONTIGUOUS suffices.
 _int_ptr = ctypes.POINTER(ctypes.c_int)
 _double_ptr = ctypes.POINTER(ctypes.c_double)
+_f64_array = np.ctypeslib.ndpointer(dtype=wp, flags="F_CONTIGUOUS")
+_f64_vector = np.ctypeslib.ndpointer(dtype=wp, flags="C_CONTIGUOUS")
 
-# Arrays with two or more dimensions must be Fortran-contiguous because the
-# arrays are consumed by Fortran.
-_f64_array = np.ctypeslib.ndpointer(
-    dtype=wp,
-    flags="F_CONTIGUOUS",
-)
-
-# One-dimensional arrays have identical C and Fortran memory ordering.
-_f64_vector = np.ctypeslib.ndpointer(
-    dtype=wp,
-    flags="C_CONTIGUOUS",
-)
-
-
-# ---------------------------------------------------------------------------
-# Fortran wrapper signature
-# ---------------------------------------------------------------------------
-
+# Exact argument signature of vumat_pywrap() in src/materials/vumat_pywrap.f90.
+# Any mismatch in order, mutability, or contiguity is caught here before entering Fortran.
 _lib.vumat_pywrap.argtypes = [
-    _int_ptr,        # nblock
-    _int_ptr,        # ndir
-    _int_ptr,        # nshr
-    _int_ptr,        # nstatev
-    _int_ptr,        # nfieldv
-    _int_ptr,        # nprops
-    _int_ptr,        # lanneal
-    _double_ptr,     # steptime
-    _double_ptr,     # totaltime
-    _double_ptr,     # dt
-    ctypes.c_char_p, # cmname
-
-    _f64_array,      # coordmp
-    _f64_vector,     # charlength
-    _f64_vector,     # props
-    _f64_vector,     # density
-    _f64_array,      # straininc
-    _f64_array,      # relspininc
-    _f64_vector,     # tempold
-    _f64_array,      # stretchold
-    _f64_array,      # defgradold
-    _f64_array,      # fieldold
-    _f64_array,      # stressold
-    _f64_array,      # stateold
-    _f64_vector,     # enerinternold
-    _f64_vector,     # enerinelasold
-    _f64_vector,     # tempnew
-    _f64_array,      # stretchnew
-    _f64_array,      # defgradnew
-    _f64_array,      # fieldnew
-    _f64_array,      # stressnew
-    _f64_array,      # statenew
-    _f64_vector,     # enerinternnew
-    _f64_vector,     # enerinelasnew
+    _int_ptr, _int_ptr, _int_ptr, _int_ptr, _int_ptr, _int_ptr, _int_ptr,  # nblock..lanneal
+    _double_ptr, _double_ptr, _double_ptr, ctypes.c_char_p,                # steptime, totaltime, dt, cmname
+    _f64_array, _f64_vector, _f64_vector, _f64_vector,                     # coordmp, charlength, props, density
+    _f64_array, _f64_array, _f64_vector, _f64_array, _f64_array,           # straininc, relspininc, tempold, stretchold, defgradold
+    _f64_array, _f64_array, _f64_array, _f64_vector, _f64_vector,          # fieldold, stressold, stateold, enerinternold, enerinelasold
+    _f64_vector, _f64_array, _f64_array, _f64_array,                       # tempnew, stretchnew, defgradnew, fieldnew
+    _f64_array, _f64_array, _f64_vector, _f64_vector,                      # stressnew, statenew, enerinternnew, enerinelasnew
 ]
-
 _lib.vumat_pywrap.restype = None
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-def _as_fortran_array(value, expected_shape=None):
-    array = np.asarray(value, dtype=wp)
-
-    if expected_shape is not None and array.shape != expected_shape:
-        raise ValueError(
-            f"Expected shape {expected_shape}, received {array.shape}"
-        )
-
-    return np.asfortranarray(array, dtype=wp)
-
-
-def _as_vector(value, expected_length=None):
-    array = np.ascontiguousarray(
-        np.asarray(value, dtype=wp).reshape(-1)
-    )
-
-    if expected_length is not None and array.size != expected_length:
-        raise ValueError(
-            f"Expected vector length {expected_length}, "
-            f"received {array.size}"
-        )
-
-    return array
-
-
-def _expand_to_six_components(array, nblock, name):
+class _VUMATWorkspace:
     """
-    Convert either four- or six-component input to six-component Voigt form.
+    Persistent Fortran-contiguous scratch buffers for zero-allocation VUMAT calls.
 
-    Component order:
-        0: xx
-        1: yy
-        2: zz
-        3: xy
-        4: yz
-        5: zx
+    Created by:
+        vumat_update_block() on the first call for a given (nblock, nstatev, fieldv) tuple,
+        then cached in _WORKSPACES and reused on every subsequent time step.
 
-    Four-component input is interpreted as:
-        [xx, yy, zz, xy]
-
-    The yz and zx components are set to zero.
+    Purpose:
+        Eliminates per-step NumPy heap allocations and garbage-collection overhead
+        across thousands of explicit time steps. All 2D arrays are allocated once
+        with order="F" so Fortran reads and writes them directly without transposing.
     """
-    array = np.asarray(array, dtype=wp)
 
-    if array.ndim != 2 or array.shape[0] != nblock:
-        raise ValueError(
-            f"{name} must have shape (nblock, 4) or (nblock, 6); "
-            f"received {array.shape}"
-        )
+    def __init__(self, nblock: int, nstatev: int, fieldv: int):
+        # VUMAT is always invoked in 3D Abaqus convention:
+        #   ndir = 3 (xx, yy, zz), nshr = 3 (xy, yz, zx)
+        #   nstress = 6, ndefgrad = 9
+        ndir, nshr = 3, 3
+        nstress = ndir + nshr
+        ndefgrad = ndir + 2 * nshr
 
-    ncomponents = array.shape[1]
+        # Persistent ctypes scalar boxes passed by reference (ctypes.byref) to Fortran
+        self.nblock_c = ctypes.c_int(nblock)
+        self.ndir_c = ctypes.c_int(ndir)
+        self.nshr_c = ctypes.c_int(nshr)
+        self.nstatev_c = ctypes.c_int(nstatev)
+        self.nfieldv_c = ctypes.c_int(fieldv)
+        self.nprops_c = ctypes.c_int(0)
+        self.lanneal_c = ctypes.c_int(0)
+        self.steptime_c = ctypes.c_double(0.0)
+        self.totaltime_c = ctypes.c_double(0.0)
+        self.dt_c = ctypes.c_double(0.0)
 
-    if ncomponents == 6:
-        return np.asfortranarray(array, dtype=wp)
+        # Persistent Fortran-ordered input buffers (read by Fortran VUMAT).
+        # Optional fields default to physically valid baselines (zeros, or I for F).
+        self.coordmp = np.zeros((nblock, 3), dtype=wp, order="F")
+        self.charlength = np.ones(nblock, dtype=wp)
+        self.density = np.empty(nblock, dtype=wp)
+        self.straininc = np.zeros((nblock, nstress), dtype=wp, order="F")
+        self.relspininc = np.zeros((nblock, nshr), dtype=wp, order="F")
+        self.tempold = np.zeros(nblock, dtype=wp)
+        self.stretchold = np.zeros((nblock, nstress), dtype=wp, order="F")
+        self.defgradold = np.zeros((nblock, ndefgrad), dtype=wp, order="F")
+        self.defgradold[:, :3] = 1.0  # Identity F_11 = F_22 = F_33 = 1
+        self.fieldold = np.zeros((nblock, fieldv), dtype=wp, order="F")
+        self.stressold = np.zeros((nblock, nstress), dtype=wp, order="F")
+        self.stateold = np.empty((nblock, nstatev), dtype=wp, order="F")
+        self.enerinternold = np.empty(nblock, dtype=wp)
+        self.enerinelasold = np.empty(nblock, dtype=wp)
 
-    if ncomponents != 4:
-        raise ValueError(
-            f"{name} must have 4 or 6 components; "
-            f"received {ncomponents}"
-        )
-
-    expanded = np.zeros(
-        (nblock, 6),
-        dtype=wp,
-        order="F",
-    )
-
-    # Four-component plane-strain layout:
-    # [xx, yy, zz, xy]
-    expanded[:, 0] = array[:, 0]
-    expanded[:, 1] = array[:, 1]
-    expanded[:, 2] = array[:, 2]
-    expanded[:, 3] = array[:, 3]
-
-    # expanded[:, 4] = yz = 0
-    # expanded[:, 5] = zx = 0
-
-    return expanded
+        # Persistent Fortran-ordered updated-kinematics and output buffers
+        # (stressnew, statenew, enerinternnew, enerinelasnew are written by Fortran VUMAT).
+        self.tempnew = np.zeros(nblock, dtype=wp)
+        self.stretchnew = np.zeros((nblock, nstress), dtype=wp, order="F")
+        self.defgradnew = np.zeros((nblock, ndefgrad), dtype=wp, order="F")
+        self.defgradnew[:, :3] = 1.0  # Identity F_11 = F_22 = F_33 = 1
+        self.fieldnew = np.zeros((nblock, fieldv), dtype=wp, order="F")
+        self.stressnew = np.empty((nblock, nstress), dtype=wp, order="F")
+        self.statenew = np.empty((nblock, nstatev), dtype=wp, order="F")
+        self.enerinternnew = np.empty(nblock, dtype=wp)
+        self.enerinelasnew = np.empty(nblock, dtype=wp)
 
 
-# ---------------------------------------------------------------------------
-# VUMAT block update
-# ---------------------------------------------------------------------------
+# Module-level cache of workspaces keyed by (nblock, nstatev, fieldv)
+_WORKSPACES: dict[tuple[int, int, int], _VUMATWorkspace] = {}
+
+# Lightweight wall-clock profiler separating Python buffer prep from Fortran compute
+_TIMING = {"prep": 0.0, "fortran": 0.0, "calls": 0}
+
+
+def reset_vumat_timing() -> None:
+    """Reset accumulated bridge-overhead and Fortran-compute timers (called by benchmarks)."""
+    _TIMING["prep"] = 0.0
+    _TIMING["fortran"] = 0.0
+    _TIMING["calls"] = 0
+
+
+def get_vumat_timing() -> dict[str, float | int]:
+    """Return a snapshot of accumulated {'prep', 'fortran', 'calls'} timing metrics."""
+    return dict(_TIMING)
+
+
+def _fill_six_components(src: np.ndarray, dst: np.ndarray, name: str) -> None:
+    """
+    Copy a 4- or 6-component Voigt array into a 6-component Fortran-ordered buffer.
+
+    Called by:
+        vumat_update_block() for straininc and stressold.
+
+    Information exchanged:
+        Reads src (nblock, 4 or 6) and writes in-place into dst (nblock, 6, order="F").
+        For 2D plane-strain 4-component inputs [xx, yy, zz, xy], pads [yz, zx] with 0.0.
+    """
+    ncols = src.shape[1]
+    if ncols == 6:
+        np.copyto(dst, src)
+    elif ncols == 4:
+        dst[:, :4] = src
+        dst[:, 4:] = 0.0
+    else:
+        raise ValueError(f"{name} must have 4 or 6 components; received {ncols}")
+
 
 def vumat_update_block(
     props: np.ndarray,
@@ -179,6 +177,7 @@ def vumat_update_block(
     dt: float,
     steptime: float = 0.0,
     totaltime: float = 0.0,
+    cmname: str = "AL_FOAM",
     coordmp: np.ndarray | None = None,
     tempold: np.ndarray | None = None,
     stretchold: np.ndarray | None = None,
@@ -190,390 +189,127 @@ def vumat_update_block(
     fieldv: int = 0,
 ):
     """
-    Call the 3D Fortran VUMAT.
+    Invoke the compiled 3D Fortran VUMAT for a block of NBLOCK quadrature points
+    using persistent zero-copy buffers.
 
-    The VUMAT is always called with:
+    Called by:
+        VUMATMaterialModel.stress_and_state_update() [src/materials/vumat_material.py].
 
-        NDIR = 3
-        NSHR = 3
+    Information received:
+        Mandatory state/kinematics at t_n:
+            props, straininc, stressold, stateold, enerinternold, enerinelasold,
+            density, dt, steptime, totaltime, cmname.
+        Optional finite-strain / auxiliary fields:
+            defgradold, defgradnew, stretchold, stretchnew, coordmp, tempold,
+            fieldold, relspininc, fieldv.
 
-    Six-component Voigt order:
+    Information sent to Fortran (_lib.vumat_pywrap -> VUMAT):
+        Pointers to all persistent Fortran-contiguous arrays in _VUMATWorkspace,
+        plus scalar arguments by reference and cmname as a null-terminated ASCII string.
 
-        [xx, yy, zz, xy, yz, zx]
-
-    Four-component input is accepted for compatibility with the existing
-    2D plane-strain code.
-
-    A lightweight profiler separates:
-
-        1. Input preparation
-        2. Output allocation
-        3. ctypes/scalar setup
-        4. Actual Fortran VUMAT call
+    Information returned to VUMATMaterialModel:
+        (ws.stressnew, ws.statenew, ws.enerinternnew, ws.enerinelasnew)
+        NOTE: These are direct views into the persistent workspace buffers and will
+        be overwritten on the next call to vumat_update_block(); the caller
+        (ExplicitForceAssembler) copies them into constitutive_state immediately.
     """
+    t0 = time.perf_counter()
 
-    # =======================================================================
-    # PROFILER
-    # =======================================================================
+    straininc_in = np.asarray(straininc, dtype=wp)
+    stateold_in = np.asarray(stateold, dtype=wp)
+    stressold_in = np.asarray(stressold, dtype=wp)
+    props_vec = np.ascontiguousarray(props, dtype=wp).reshape(-1)
 
-    profile_start = time.perf_counter()
+    nblock = straininc_in.shape[0]
+    nstatev = stateold_in.shape[1]
 
-    # -----------------------------------------------------------------------
-    # Fixed 3D VUMAT dimensions
-    # -----------------------------------------------------------------------
+    # Fetch or initialize the persistent workspace for this block size
+    key = (nblock, nstatev, fieldv)
+    ws = _WORKSPACES.get(key)
+    if ws is None:
+        ws = _VUMATWorkspace(nblock, nstatev, fieldv)
+        _WORKSPACES[key] = ws
 
-    ndir = 3
-    nshr = 3
-    nstress = ndir + nshr
-    ndefgrad = ndir + 2 * nshr
+    # Copy mandatory inputs in-place into persistent Fortran-contiguous buffers
+    _fill_six_components(straininc_in, ws.straininc, "straininc")
+    _fill_six_components(stressold_in, ws.stressold, "stressold")
+    np.copyto(ws.stateold, stateold_in)
+    np.copyto(ws.density, np.asarray(density, dtype=wp).reshape(-1))
+    np.copyto(ws.enerinternold, np.asarray(enerinternold, dtype=wp).reshape(-1))
+    np.copyto(ws.enerinelasold, np.asarray(enerinelasold, dtype=wp).reshape(-1))
 
-    straininc_input = np.asarray(straininc, dtype=wp)
+    # Copy optional inputs only when provided by the caller (e.g., finite_strain=True)
+    if coordmp is not None:
+        np.copyto(ws.coordmp, coordmp)
+    if tempold is not None:
+        np.copyto(ws.tempold, np.asarray(tempold, dtype=wp).reshape(-1))
+    if stretchold is not None:
+        np.copyto(ws.stretchold, stretchold)
+    if defgradold is not None:
+        np.copyto(ws.defgradold, defgradold)
+    if fieldold is not None and fieldv > 0:
+        np.copyto(ws.fieldold, fieldold)
+    if relspininc is not None:
+        np.copyto(ws.relspininc, relspininc)
+    if stretchnew is not None:
+        np.copyto(ws.stretchnew, stretchnew)
+    if defgradnew is not None:
+        np.copyto(ws.defgradnew, defgradnew)
 
-    if straininc_input.ndim != 2:
-        raise ValueError(
-            f"straininc must be two-dimensional; "
-            f"received shape {straininc_input.shape}"
-        )
+    # Update mutable ctypes scalars in-place (no new scalar object allocations)
+    ws.nprops_c.value = props_vec.size
+    ws.steptime_c.value = float(steptime)
+    ws.totaltime_c.value = float(totaltime)
+    ws.dt_c.value = float(dt)
+    cmname_c = ctypes.c_char_p(cmname.encode("ascii"))
 
-    nblock = straininc_input.shape[0]
+    t1 = time.perf_counter()
 
-    if nblock == 0:
-        raise ValueError("straininc must contain at least one block point")
-
-    # -----------------------------------------------------------------------
-    # Basic input arrays
-    # -----------------------------------------------------------------------
-
-    props = _as_vector(props)
-    density = _as_vector(density, nblock)
-
-    stateold_input = np.asarray(stateold, dtype=wp)
-
-    if stateold_input.ndim != 2:
-        raise ValueError(
-            f"stateold must be two-dimensional; "
-            f"received shape {stateold_input.shape}"
-        )
-
-    if stateold_input.shape[0] != nblock:
-        raise ValueError(
-            f"stateold first dimension must be {nblock}; "
-            f"received {stateold_input.shape[0]}"
-        )
-
-    nstatev = stateold_input.shape[1]
-    nprops = props.size
-    lanneal = 0
-
-    # -----------------------------------------------------------------------
-    # Expand all constitutive arrays to 3D six-component form
-    # -----------------------------------------------------------------------
-
-    straininc = _expand_to_six_components(
-        straininc_input,
-        nblock,
-        "straininc",
-    )
-
-    stressold = _expand_to_six_components(
-        stressold,
-        nblock,
-        "stressold",
-    )
-
-    stateold = np.asfortranarray(
-        stateold_input,
-        dtype=wp,
-    )
-
-    # -----------------------------------------------------------------------
-    # Optional input arrays
-    # -----------------------------------------------------------------------
-
-    if coordmp is None:
-        coordmp = np.zeros(
-            (nblock, 3),
-            dtype=wp,
-            order="F",
-        )
-    else:
-        coordmp = np.asarray(
-            coordmp,
-            dtype=wp,
-        )
-
-        if coordmp.ndim != 2 or coordmp.shape[0] != nblock:
-            raise ValueError(
-                f"coordmp must have shape (nblock, ncoord); "
-                f"received {coordmp.shape}"
-            )
-
-        coordmp = np.asfortranarray(
-            coordmp,
-            dtype=wp,
-        )
-
-    if tempold is None:
-        tempold = np.zeros(
-            nblock,
-            dtype=wp,
-        )
-    else:
-        tempold = _as_vector(
-            tempold,
-            nblock,
-        )
-
-    if stretchold is None:
-        stretchold = np.zeros(
-            (nblock, nstress),
-            dtype=wp,
-            order="F",
-        )
-    else:
-        stretchold = _as_fortran_array(
-            stretchold,
-            (nblock, nstress),
-        )
-
-    if defgradold is None:
-        defgradold = np.zeros(
-            (nblock, ndefgrad),
-            dtype=wp,
-            order="F",
-        )
-
-        defgradold[:, 0] = 1.0
-        defgradold[:, 1] = 1.0
-        defgradold[:, 2] = 1.0
-
-    else:
-        defgradold = _as_fortran_array(
-            defgradold,
-            (nblock, ndefgrad),
-        )
-
-    if fieldv < 0:
-        raise ValueError(
-            f"fieldv must be nonnegative; received {fieldv}"
-        )
-
-    if fieldold is None:
-        fieldold = np.zeros(
-            (nblock, fieldv),
-            dtype=wp,
-            order="F",
-        )
-    else:
-        fieldold = np.asarray(
-            fieldold,
-            dtype=wp,
-        )
-
-        if fieldold.shape != (nblock, fieldv):
-            raise ValueError(
-                f"fieldold must have shape {(nblock, fieldv)}; "
-                f"received {fieldold.shape}"
-            )
-
-        fieldold = np.asfortranarray(
-            fieldold,
-            dtype=wp,
-        )
-
-    if relspininc is None:
-        relspininc = np.zeros(
-            (nblock, nshr),
-            dtype=wp,
-            order="F",
-        )
-    else:
-        relspininc = _as_fortran_array(
-            relspininc,
-            (nblock, nshr),
-        )
-
-    # -----------------------------------------------------------------------
-    # End of input preparation
-    # -----------------------------------------------------------------------
-
-    input_time = time.perf_counter() - profile_start
-
-    # =======================================================================
-    # Output arrays
-    # =======================================================================
-
-    output_start = time.perf_counter()
-
-    stressnew = np.zeros(
-        (nblock, nstress),
-        dtype=wp,
-        order="F",
-    )
-
-    statenew = np.zeros(
-        (nblock, nstatev),
-        dtype=wp,
-        order="F",
-    )
-
-    tempnew = np.zeros(
-        nblock,
-        dtype=wp,
-    )
-
-    if stretchnew is None:
-        stretchnew = np.zeros((nblock, nstress), dtype=wp, order="F")
-    else:
-        stretchnew = _as_fortran_array(stretchnew, expected_shape=(nblock, nstress))
-
-    if defgradnew is None:
-        defgradnew = np.array(defgradold, copy=True, order="F")
-    else:
-        defgradnew = _as_fortran_array(defgradnew, expected_shape=(nblock, ndefgrad))
-    fieldnew = np.zeros(
-        (nblock, fieldv),
-        dtype=wp,
-        order="F",
-    )
-
-    enerinternnew = np.zeros(nblock, dtype=wp)
-    enerinelasnew = np.zeros(nblock, dtype=wp)
-
-    # -----------------------------------------------------------------------
-    # Additional arrays
-    # -----------------------------------------------------------------------
-
-    charlength = np.ones(
-        nblock,
-        dtype=wp,
-    )
-
-    enerinternold = _as_vector(enerinternold, nblock)
-    enerinelasold = _as_vector(enerinelasold, nblock)
-
-    output_time = time.perf_counter() - output_start
-
-    # =======================================================================
-    # ctypes/scalar setup
-    # =======================================================================
-
-    ctypes_start = time.perf_counter()
-
-    nblock_c = ctypes.c_int(nblock)
-    ndir_c = ctypes.c_int(ndir)
-    nshr_c = ctypes.c_int(nshr)
-    nstatev_c = ctypes.c_int(nstatev)
-    nfieldv_c = ctypes.c_int(fieldv)
-    nprops_c = ctypes.c_int(nprops)
-    lanneal_c = ctypes.c_int(lanneal)
-
-    steptime_c = ctypes.c_double(float(steptime))
-    totaltime_c = ctypes.c_double(float(totaltime))
-    dt_c = ctypes.c_double(float(dt))
-
-    # The Fortran declaration is:
-    # character(kind=c_char) :: cmname(*)
-    cmname = ctypes.c_char_p(b"AL_FOAM")
-
-    ctypes_time = time.perf_counter() - ctypes_start
-
-    # =======================================================================
-    # Actual Fortran VUMAT call
-    # =======================================================================
-
-    fortran_start = time.perf_counter()
-
+    # Cross the Python -> C -> Fortran boundary into vumat_pywrap.f90 -> VUMAT
     _lib.vumat_pywrap(
-        ctypes.byref(nblock_c),
-        ctypes.byref(ndir_c),
-        ctypes.byref(nshr_c),
-        ctypes.byref(nstatev_c),
-        ctypes.byref(nfieldv_c),
-        ctypes.byref(nprops_c),
-        ctypes.byref(lanneal_c),
-        ctypes.byref(steptime_c),
-        ctypes.byref(totaltime_c),
-        ctypes.byref(dt_c),
-        cmname,
-
-        coordmp,
-        charlength,
-        props,
-        density,
-        straininc,
-        relspininc,
-        tempold,
-        stretchold,
-        defgradold,
-        fieldold,
-        stressold,
-        stateold,
-        enerinternold,
-        enerinelasold,
-        tempnew,
-        stretchnew,
-        defgradnew,
-        fieldnew,
-        stressnew,
-        statenew,
-        enerinternnew,
-        enerinelasnew,
+        ctypes.byref(ws.nblock_c),
+        ctypes.byref(ws.ndir_c),
+        ctypes.byref(ws.nshr_c),
+        ctypes.byref(ws.nstatev_c),
+        ctypes.byref(ws.nfieldv_c),
+        ctypes.byref(ws.nprops_c),
+        ctypes.byref(ws.lanneal_c),
+        ctypes.byref(ws.steptime_c),
+        ctypes.byref(ws.totaltime_c),
+        ctypes.byref(ws.dt_c),
+        cmname_c,
+        ws.coordmp,
+        ws.charlength,
+        props_vec,
+        ws.density,
+        ws.straininc,
+        ws.relspininc,
+        ws.tempold,
+        ws.stretchold,
+        ws.defgradold,
+        ws.fieldold,
+        ws.stressold,
+        ws.stateold,
+        ws.enerinternold,
+        ws.enerinelasold,
+        ws.tempnew,
+        ws.stretchnew,
+        ws.defgradnew,
+        ws.fieldnew,
+        ws.stressnew,
+        ws.statenew,
+        ws.enerinternnew,
+        ws.enerinelasnew,
     )
 
-    fortran_time = time.perf_counter() - fortran_start
-
-    # =======================================================================
-    # Accumulate profiler results
-    # =======================================================================
-
-    if not hasattr(vumat_update_block, "_timing"):
-        vumat_update_block._timing = {
-            "input": 0.0,
-            "output": 0.0,
-            "ctypes": 0.0,
-            "fortran": 0.0,
-            "calls": 0,
-        }
-
-    timing = vumat_update_block._timing
-
-    timing["input"] += input_time
-    timing["output"] += output_time
-    timing["ctypes"] += ctypes_time
-    timing["fortran"] += fortran_time
-    timing["calls"] += 1
-
-    # Print once at the end of the expected 10,000-call run.
-    if timing["calls"] == 10000:
-        total = (
-            timing["input"]
-            + timing["output"]
-            + timing["ctypes"]
-            + timing["fortran"]
-        )
-
-        print(
-            "\n"
-            "============================================================\n"
-            "VUMAT WRAPPER PROFILER\n"
-            "============================================================\n"
-            f"Calls              : {timing['calls']}\n"
-            f"Input preparation  : {timing['input']:.6f} s "
-            f"({100.0 * timing['input'] / total:.1f}%)\n"
-            f"Output allocation  : {timing['output']:.6f} s "
-            f"({100.0 * timing['output'] / total:.1f}%)\n"
-            f"ctypes setup       : {timing['ctypes']:.6f} s "
-            f"({100.0 * timing['ctypes'] / total:.1f}%)\n"
-            f"Fortran VUMAT      : {timing['fortran']:.6f} s "
-            f"({100.0 * timing['fortran'] / total:.1f}%)\n"
-            f"Measured total     : {total:.6f} s\n"
-            "============================================================\n"
-        )
+    t2 = time.perf_counter()
+    _TIMING["prep"] += t1 - t0
+    _TIMING["fortran"] += t2 - t1
+    _TIMING["calls"] += 1
 
     return (
-        stressnew,
-        statenew,
-        enerinternnew,
-        enerinelasnew,
+        ws.stressnew,
+        ws.statenew,
+        ws.enerinternnew,
+        ws.enerinelasnew,
     )

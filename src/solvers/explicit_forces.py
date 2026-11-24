@@ -14,8 +14,7 @@ import basix.ufl
 
 from preprocessing.constants import *
 from preprocessing.fem_fields import FieldBuilder
-from materials.von_mises_bilinear import BilinearVonMisesModel
-from materials.df_small_strain import SmallStrainDFModel
+from materials.vumat_material import VUMATMaterialModel
 from preprocessing.config import MaterialConfig
 
 from solvers.kinematics import (
@@ -35,7 +34,7 @@ class ExplicitForceAssembler:
     - External force from scalar traction on the PROXIMALEND boundary.
     """
 
-    def __init__(self, domain, facet_tags, fields: FieldBuilder, material_model: SmallStrainDFModel, material: MaterialConfig):
+    def __init__(self, domain, facet_tags, fields: FieldBuilder, material_model: VUMATMaterialModel, material: MaterialConfig):
         self.domain = domain
         self.facet_tags = facet_tags
         self.fields = fields

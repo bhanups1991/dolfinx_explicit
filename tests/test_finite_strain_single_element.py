@@ -5,7 +5,7 @@ from dolfinx import fem, mesh
 from src.preprocessing.config import MaterialConfig
 from src.preprocessing.constants import PROXIMALEND
 from src.preprocessing.fem_fields import FieldBuilder
-from src.materials.df_small_strain import SmallStrainDFModel
+from src.materials.vumat_material import VUMATMaterialModel
 from src.solvers.explicit_forces import ExplicitForceAssembler
 
 
@@ -64,7 +64,7 @@ def _build_single_element_assembler():
     fields = FieldBuilder(domain, element_degree=1, finite_strain=True)
     fields.build()
 
-    material_model = SmallStrainDFModel(material)
+    material_model = VUMATMaterialModel.from_deshpande_fleck(material)
     assembler = ExplicitForceAssembler(
         domain=domain,
         facet_tags=facet_tags,

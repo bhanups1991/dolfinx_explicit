@@ -17,9 +17,9 @@ from postprocessing.plot_distal_end_history import Foam2DPlotter
 
 def main():
     geometry = GeometryConfig(length=25e-3, 
-                              height=25e-3, 
+                              height=10e-3, 
                               nx=100,
-                              ny=100)
+                              ny=10)
     
     material = MaterialConfig(rho=204,
                               

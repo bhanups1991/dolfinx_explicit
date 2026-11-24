@@ -35,7 +35,7 @@ for _p in (str(_ROOT), str(_ROOT / "src")):
 from src.preprocessing.config import MaterialConfig
 from src.preprocessing.constants import PROXIMALEND
 from src.preprocessing.fem_fields import FieldBuilder
-from src.materials.df_small_strain import SmallStrainDFModel
+from src.materials.vumat_material import VUMATMaterialModel
 from src.solvers.explicit_forces import ExplicitForceAssembler
 
 
@@ -76,7 +76,7 @@ def run_fenics_uniaxial_compression(
     target_disp: float = -0.6,
     total_time: float = 2.0e-4,
     n_steps: int = 2000,
-) -> tuple[SmallStrainDFModel, MaterialConfig]:
+) -> tuple[VUMATMaterialModel, MaterialConfig]:
     # single 1m x 1m q1 plane-strain quadrilateral element
     domain = mesh.create_unit_square(
         MPI.COMM_WORLD,
@@ -100,7 +100,7 @@ def run_fenics_uniaxial_compression(
     fields = FieldBuilder(domain, element_degree=1, finite_strain=finite_strain)
     fields.build()
 
-    material_model = SmallStrainDFModel(material)
+    material_model = VUMATMaterialModel(material)
     assembler = ExplicitForceAssembler(
         domain=domain,
         facet_tags=facet_tags,
@@ -167,7 +167,7 @@ def run_fenics_uniaxial_compression(
 def write_abaqus_inp(
     inp_path: Path,
     nlgeom: bool,
-    material_model: SmallStrainDFModel,
+    material_model: VUMATMaterialModel,
     material: MaterialConfig,
     target_disp: float = -0.6,
     total_time: float = 2.0e-4,
@@ -175,7 +175,7 @@ def write_abaqus_inp(
     # extract props vector dynamically if exposed by material_model
     props = getattr(material_model, "props", None)
     if props is None:
-        props_lines = "** TODO: paste PROPS array from df_small_strain.py (8 values per line)"
+        props_lines = "** TODO: paste PROPS array from vumat_material.py (8 values per line)"
         nprops = 0
     else:
         props_arr = np.asarray(props, dtype=np.float64).ravel()
