@@ -25,4 +25,13 @@ gfortran -O3 -fopenmp -fPIC -shared \
     vumat_pywrap.f90 \
     -o libvumat.so && \
 nm -D libvumat.so | grep vumat_pywrap
-cd ../../
+
+
+gfortran -O3 -fopenmp -fPIC -shared \
+    -ffixed-line-length-none \
+    -fdefault-real-8 \
+    -fdefault-double-8 \
+    vumat_jc.f vumat_pywrap.f90 \
+    -o libvumat_jc.so
+nm -D libvumat_jc.so | grep vumat_pywrap
+cd ../..

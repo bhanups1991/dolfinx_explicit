@@ -9,38 +9,7 @@ from src.materials.vumat_material import VUMATMaterialModel
 from src.solvers.explicit_forces import ExplicitForceAssembler
 
 
-def _make_foam_config() -> MaterialConfig:
-    # aluminum-foam parameters for single-element finite-strain verification
-    E = 1.0e9
-    nu = 0.25
-    return MaterialConfig(
-        rho=500.0,
-        E=E,
-        nu=nu,
-        sigma_pl=10.0e6,
-        alpha_df=2.12,
-        hardening_params={},
-        elas_mod=E,
-        elas_pr=nu,
-        plas_pr=0.0,
-        alfa=2.12,
-        beta=1.0,
-        rate_mu=1.0e-4,
-        rate_eta=1.0,
-        var_a=3.444e6,
-        var_b=0.511e6,
-        var_d=0.05,
-        var_e=20,
-        var_p=1.5,
-        c1=0.0,
-        c2=0.0,
-        c3=0.0,
-        c4=0.0,
-        c0=10.0e6,
-    )
-
-
-def _build_single_element_assembler():
+def _build_single_element_assembler(material: MaterialConfig):
     # single 1m x 1m q1 quadrilateral element with finite_strain enabled
     domain = mesh.create_unit_square(
         MPI.COMM_WORLD,
@@ -60,7 +29,6 @@ def _build_single_element_assembler():
         np.full(len(left_facets), PROXIMALEND, dtype=np.int32),
     )
 
-    material = _make_foam_config()
     fields = FieldBuilder(domain, element_degree=1, finite_strain=True)
     fields.build()
 
@@ -77,7 +45,7 @@ def _build_single_element_assembler():
     assembler.build_cached_forms(u)
 
     num_cells = domain.topology.index_map(domain.topology.dim).size_local
-    n_qp = 4
+    n_qp = assembler.n_qp
     constitutive_state = {
         "stress": np.zeros((num_cells, n_qp, 6), dtype=np.float64),
         "statev": np.zeros((num_cells, n_qp, material_model.nstatev), dtype=np.float64),
@@ -88,9 +56,9 @@ def _build_single_element_assembler():
     return fields, assembler, u, constitutive_state
 
 
-def test_finite_strain_rigid_body_rotation():
+def test_finite_strain_rigid_body_rotation(foam_material):
     # verify zero stress and zero internal force under 45 degree rigid rotation
-    fields, assembler, u, constitutive_state = _build_single_element_assembler()
+    fields, assembler, u, constitutive_state = _build_single_element_assembler(foam_material)
 
     theta = np.deg2rad(45.0)
     c, s = np.cos(theta), np.sin(theta)
@@ -107,9 +75,9 @@ def test_finite_strain_rigid_body_rotation():
     assert np.allclose(f_int.array, 0.0, atol=tol_stress)
 
 
-def test_finite_strain_large_uniaxial_compression():
+def test_finite_strain_large_uniaxial_compression(foam_material):
     # verify 60 percent nominal compression and deformed-area pk1 nodal forces
-    fields, assembler, u, constitutive_state = _build_single_element_assembler()
+    fields, assembler, u, constitutive_state = _build_single_element_assembler(foam_material)
 
     n_steps = 200
     target_disp = -0.6
@@ -145,12 +113,11 @@ def test_finite_strain_large_uniaxial_compression():
 
     # top edge length shrinks to F11 so total y-force equals F11 * sig_yy
     assert np.isclose(np.sum(f_arr[top_nodes, 1]), F11 * sig_yy, rtol=1e-6)
-    
-    
-    
-def test_finite_strain_uniaxial_tension():
+
+
+def test_finite_strain_uniaxial_tension(foam_material):
     # verify 20 percent uniaxial tension and deformed-area pk1 nodal forces (holzapfel 2000 ch 3)
-    fields, assembler, u, constitutive_state = _build_single_element_assembler()
+    fields, assembler, u, constitutive_state = _build_single_element_assembler(foam_material)
 
     n_steps = 100
     target_disp = 0.2
@@ -187,9 +154,9 @@ def test_finite_strain_uniaxial_tension():
     assert np.isclose(np.sum(f_arr[top_nodes, 1]), F11 * sig_yy, rtol=1e-6)
 
 
-def test_finite_strain_hydrostatic_compression():
+def test_finite_strain_hydrostatic_compression(foam_material):
     # verify equibiaxial plane-strain compression symmetry and pk1 force balance (holzapfel 2000 ch 3)
-    fields, assembler, u, constitutive_state = _build_single_element_assembler()
+    fields, assembler, u, constitutive_state = _build_single_element_assembler(foam_material)
 
     n_steps = 150
     target_disp = -0.3
@@ -228,9 +195,9 @@ def test_finite_strain_hydrostatic_compression():
     assert np.isclose(np.sum(f_arr[top_nodes, 1]), F_diag * sig_yy, rtol=1e-6)
 
 
-def test_finite_strain_simple_shear():
+def test_finite_strain_simple_shear(foam_material):
     # verify finite simple shear with green-naghdi rotation and pk1 traction (hughes & winget 1980, belytschko et al 2014 ch 4)
-    fields, assembler, u, constitutive_state = _build_single_element_assembler()
+    fields, assembler, u, constitutive_state = _build_single_element_assembler(foam_material)
 
     n_steps = 200
     gamma_max = 0.5
@@ -270,9 +237,9 @@ def test_finite_strain_simple_shear():
     )
 
 
-def test_finite_strain_cyclic_loading_dissipation():
+def test_finite_strain_cyclic_loading_dissipation(foam_material):
     # verify non-negative plastic dissipation and residual stress under compression-unloading cycle (deshpande & fleck 2000)
-    fields, assembler, u, constitutive_state = _build_single_element_assembler()
+    fields, assembler, u, constitutive_state = _build_single_element_assembler(foam_material)
 
     n_load = 150
     n_unload = 150

@@ -100,19 +100,9 @@ C
 *       
 ***********************************************************
 * STEP 1: ELASTIC PREDICTION
-* The initial !$OMP directive is required to parallelize the loop over K, which is the block index. 
-* The variables that are shared among threads are specified in the SHARED clause, while the PRIVATE clause ensures that each thread has its own copy of the specified variables.
+* CHUNKING (OpenMP threading) managed by vumat_pywrap.f90 
+* for adaptability with new vumats
 ***********************************************************
-!$OMP PARALLEL DO DEFAULT(PRIVATE) SCHEDULE(GUIDED)
-!$OMP& SHARED(NBLOCK, NDIR, NSHR, NSTATEV, NFIELDV, NPROPS, LANNEAL,
-!$OMP&   STEPTIME, TOTALTIME, DT, CMNAME, COORDMP, CHARLENGTH, PROPS,
-!$OMP&   DENSITY, STRAININC, RELSPININC, TEMPOLD, STRETCHOLD,
-!$OMP&   DEFGRADOLD, FIELDOLD, STRESSOLD, STATEOLD, ENERINTERNOLD,
-!$OMP&   ENERINELASOLD, TEMPNEW, STRETCHNEW, DEFGRADNEW, FIELDNEW,
-!$OMP&   STRESSNEW, STATENEW, ENERINTERNNEW, ENERINELASNEW,
-!$OMP&   ELAS_MOD, ELAS_PR, PLAS_PR, ALFA, BETA, RATE_MU, RATE_ETA,
-!$OMP&   VAR_A, VAR_B, VAR_D, VAR_E, VAR_P, C1, C2, C3, C4, C0,
-!$OMP&   A8, TWO_G, LAMDA, THREE_G, MAX_NEWTON_ITER)        
         DO 100 K = 1, NBLOCK
         DO JJ = 1, NDIR+NSHR
             STRESSNEW(K,JJ) = STRESSOLD(K,JJ)
@@ -485,7 +475,6 @@ C
 *
         ! WRITE(*,*) 'VUMAT EXECUTION DONE.*****************************'
  100    CONTINUE
-!$OMP END PARALLEL DO
         RETURN
         CONTAINS
 !-------

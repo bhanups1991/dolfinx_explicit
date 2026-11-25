@@ -11,7 +11,7 @@ src_path = Path(__file__).resolve().parent.parent / "src"
 sys.path.insert(0, str(src_path))
 
 from preprocessing.config import GeometryConfig, MaterialConfig, TimeConfig, LoadConfig, OutputConfig, SolverConfig
-from solvers.simulation_explicit import FoamPlaneStrainSimulationExplicit
+from solvers.simulation_explicit import ExplicitSimulation
 from postprocessing.plot_distal_end_history import Foam2DPlotter
 
 
@@ -21,36 +21,30 @@ def main():
                               nx=100,
                               ny=10)
     
-    material = MaterialConfig(rho=204,
-                              
-                            # not used by vumat. kept for backward compatibility with first implemented elastic material model.
-                              E=5e6,                    
-                              nu=0.3,
-                              sigma_pl=0.15,
-                              alpha_df=1.58,
-                              hardening_params={},
-                            
-                            # following params required by vumat prop
-                              elas_mod = 71.4e6,        
-                              elas_pr = 0.18,
-                              plas_pr = 0.0,
-                              alfa = 2.12,              # computed for nu_p = 0.0 using the equations 5c and 5d in VP model paper
-                              beta = 2.12,              # not used in associative, or is same as alfa
-                              rate_mu = 0.01,
-                              rate_eta = 0.1,
-
-                              var_a = 3.444e6,
-                              var_b = 0.511e6,
-                              var_d = 0.05,
-                              var_e = 20,
-                              var_p = 1.5,
-
-                              c1 = 8.668,
-                              c2 = -14.21,
-                              c3 = 13.3,
-                              c4 = -3.453,
-                              c0 = 3.602 
-                              )
+    material = MaterialConfig(
+                                rho=204.0,
+                                E=71.4e6,
+                                nu=0.18,
+                                
+                                plas_pr=0.0,
+                                alfa=2.12,
+                                beta=2.12,
+                                
+                                rate_mu=0.01,
+                                rate_eta=0.1,
+                                
+                                var_a=3.444e6,
+                                var_b=0.511e6,
+                                var_d=0.05,
+                                var_e=20.0,
+                                var_p=1.5,
+                                
+                                c1=8.668,
+                                c2=-14.21,
+                                c3=13.3,
+                                c4=-3.453,
+                                c0=3.602,
+                            )
 
     time_cfg = TimeConfig(t_end=0.2e-3,
                           dt_maximum=3e-7,
@@ -73,7 +67,7 @@ def main():
                               finite_strain=True)
 
 
-    sim = FoamPlaneStrainSimulationExplicit(geometry, material, time_cfg, load_cfg, output_cfg, solver_cfg)
+    sim = ExplicitSimulation(geometry, material, time_cfg, load_cfg, output_cfg, solver_cfg)
     sim.run()
     
 

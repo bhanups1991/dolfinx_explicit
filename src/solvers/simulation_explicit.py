@@ -47,7 +47,7 @@ def compute_energy_residual_percent(
     return 100.0 * residual / energy_scale
 
 
-class FoamPlaneStrainSimulationExplicit:
+class ExplicitSimulation:
     """
     Explicit dynamic simulation of a 2D plane-strain foam bar.
     Uses central-difference time integration:
@@ -63,7 +63,6 @@ class FoamPlaneStrainSimulationExplicit:
         self.load_cfg = load_cfg
         self.output_cfg = output_cfg
         self.solver_cfg = solver_cfg
-        self.fields = FieldBuilder
 
         self.domain = None
         self.facet_tags = None
@@ -706,8 +705,8 @@ class FoamPlaneStrainSimulationExplicit:
         """
 
         # VUMAT elastic properties
-        E = self.material.elas_mod
-        nu = self.material.elas_pr
+        E = self.material.E
+        nu = self.material.nu
         rho = self.material.rho
 
         if E <= 0.0 or rho <= 0.0:
@@ -740,3 +739,7 @@ class FoamPlaneStrainSimulationExplicit:
         dt_critical = safety_factor * dt_cfl
 
         return dt_critical, elastic_wave_speed, h_min
+
+
+# backup name alias to prevent failure
+FoamPlaneStrainSimulationExplicit = ExplicitSimulation

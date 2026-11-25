@@ -75,7 +75,7 @@ class ExplicitForceAssembler:
             self.eps_u = self.fields.eps(self.u)
             self.epsinc_ufl = self.fields.eps(self.du)
 
-        self.W_tensor = fem.functionspace(self.domain, ("CG", 1, (self.dim, self.dim)))
+        self.W_tensor = fem.functionspace(self.domain, ("Lagrange", 1, (self.dim, self.dim)))       # under the hood, both Lagrange and CG mean C0 continuous Lagrangian finite element space
         self.W_sigma_dg = fem.functionspace(self.domain, ("DG", 0, (self.dim, self.dim)))
 
         # 2x2 gauss integration for q1 quadrilateral elements

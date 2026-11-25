@@ -9,10 +9,10 @@ class FieldBuilder:
     def __init__(self, domain, element_degree: int = 1, finite_strain: bool = False):
         """
         Builds function spaces for displacement and provides strain operators. 
-        Choosing 2D vector displacement space, CG1 (continuous lagrange with degree 1 polynomials for shape functions).
-        Can be changed later if required.
+        Choosing gdim-dimensional vector space for displacement, CG1 (continuous lagrange with degree 1 polynomials for shape functions).
+
         finite_strain=False  -> small-strain (infinitesimal) kinematics.
-        finite_strain=True   -> placeholder; weak form must be adjusted separately.
+        finite_strain=True   -> finite-strain (NLGEOM=ON) kinematics.
         """
         self.domain = domain
         self.finite_strain = finite_strain

@@ -2,45 +2,13 @@ import numpy as np
 from mpi4py import MPI
 from dolfinx import fem, mesh
 
-from src.preprocessing.config import MaterialConfig
 from src.preprocessing.constants import PROXIMALEND
 from src.preprocessing.fem_fields import FieldBuilder
 from src.materials.vumat_material import VUMATMaterialModel
 from src.solvers.explicit_forces import ExplicitForceAssembler
 
 
-def _make_elastic_foam_config() -> MaterialConfig:
-    # standard aluminum-foam parameters with high yield stress to stay elastic
-    E = 1.0e9
-    nu = 0.25
-    return MaterialConfig(
-        rho=500.0,
-        E=E,
-        nu=nu,
-        sigma_pl=10.0e6,
-        alpha_df=2.12,
-        hardening_params={},
-        elas_mod=E,
-        elas_pr=nu,
-        plas_pr=0.0,
-        alfa=2.12,
-        beta=1.0,
-        rate_mu=1.0e-4,
-        rate_eta=1.0,
-        var_a = 3.444e6,
-        var_b = 0.511e6,
-        var_d = 0.05,
-        var_e = 20,
-        var_p = 1.5,
-        c1=0.0,
-        c2=0.0,
-        c3=0.0,
-        c4=0.0,
-        c0=10.0e6,
-    )
-
-
-def test_small_strain_single_element_uniaxial_elastic():
+def test_small_strain_single_element_uniaxial_elastic(foam_material):
     # single 1m x 1m q1 quadrilateral element
     domain = mesh.create_unit_square(
         MPI.COMM_WORLD,
@@ -61,7 +29,7 @@ def test_small_strain_single_element_uniaxial_elastic():
         np.full(len(left_facets), PROXIMALEND, dtype=np.int32),
     )
 
-    material = _make_elastic_foam_config()
+    material = foam_material
     fields = FieldBuilder(domain, element_degree=1, finite_strain=False)
     fields.build()
 
@@ -84,7 +52,7 @@ def test_small_strain_single_element_uniaxial_elastic():
 
     # initialize zero constitutive state for 1 cell and 4 gauss points
     num_cells = domain.topology.index_map(domain.topology.dim).size_local
-    n_qp = 4
+    n_qp = assembler.n_qp
     constitutive_state = {
         "stress": np.zeros((num_cells, n_qp, 6), dtype=np.float64),
         "statev": np.zeros((num_cells, n_qp, material_model.nstatev), dtype=np.float64),

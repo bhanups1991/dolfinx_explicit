@@ -1,24 +1,27 @@
 """
-Low-level ctypes bridge between Python/NumPy and the compiled Fortran VUMAT library.
+Low-level ctypes bridge between Python/NumPy and compiled Fortran VUMAT libraries.
 
 Call chain and data flow during each explicit time step:
-    1. VUMATMaterialModel.stress_and_state_update()        [src/materials/vumat_material.py]
+1. VUMATMaterialModel.stress_and_state_update()        [src/materials/vumat_material.py]
            |  Passes: C-order NumPy arrays (straininc, stressold, stateold, energies,
-           |          density, optional finite-strain tensors), props, cmname, and dt.
+           |          density, optional finite-strain tensors), props, cmname, dt,
+           |          and optional lib_path.
            v
-    2. vumat_update_block()                                [this module]
+2. vumat_update_block()                                [this module]
            |  Looks up (or allocates once) a persistent _VUMATWorkspace keyed by
-           |  (nblock, nstatev, fieldv). Copies inputs in-place into pre-allocated
-           |  Fortran-contiguous (column-major, order="F") buffers and updates
-           |  ctypes scalar wrappers.
+           |  (nblock, nstatev, fieldv) and retrieves the cached ctypes.CDLL for
+           |  lib_path (defaulting to libvumat.so). Copies inputs in-place into
+           |  pre-allocated Fortran-contiguous (column-major, order="F") buffers
+           |  and updates ctypes scalar wrappers.
            v
-    3. _lib.vumat_pywrap(...)                              [src/materials/vumat_pywrap.f90]
+3. _get_lib(lib_path).vumat_pywrap(...)                [src/materials/vumat_pywrap.f90]
            |  Receives raw C pointers via Fortran iso_c_binding, converts cmname
-           |  from a C string to CHARACTER*80, and calls the standard Abaqus VUMAT.
+           |  from a C string to CHARACTER*80, and dispatches NBLOCK across OpenMP
+           |  threads in Abaqus-style sub-blocks (CHUNK = 128) to VUMAT.
            v
-    4. VUMAT(...)                                          [e.g., src/materials/vumat_df.f]
-           |  Integrates constitutive equations across K = 1..NBLOCK (OpenMP-parallel)
-           |  and writes results directly into the pre-allocated output buffers.
+4. VUMAT(...)                                          [e.g., vumat_df.f, vumat_jc.f]
+           |  Integrates constitutive equations across each sub-block and writes
+           |  results into the pre-allocated output buffers.
            v
     Returns views into the workspace output buffers (stressnew, statenew,
     enerinternnew, enerinelasnew) back to VUMATMaterialModel -> ExplicitForceAssembler.
@@ -33,10 +36,10 @@ import numpy as np
 # ---------------------------------------------------------------------------
 # Shared library loading and C-ABI type declarations
 # ---------------------------------------------------------------------------
-# Loads libvumat.so (compiled from vumat_pywrap.f90 + user VUMAT .f with
-# -fdefault-real-8 -fdefault-double-8 so Fortran REAL matches numpy.float64).
-_lib_path = os.path.join(os.path.dirname(__file__), "libvumat.so")
-_lib = ctypes.CDLL(_lib_path)
+# Default compiled VUMAT library (compiled from vumat_pywrap.f90 + user VUMAT .f
+# with -fdefault-real-8 -fdefault-double-8 so Fortran REAL matches numpy.float64).
+_DEFAULT_LIB_PATH = os.path.join(os.path.dirname(__file__), "libvumat.so")
+_LIBS: dict[str, ctypes.CDLL] = {}
 
 wp = np.float64
 
@@ -50,7 +53,7 @@ _f64_vector = np.ctypeslib.ndpointer(dtype=wp, flags="C_CONTIGUOUS")
 
 # Exact argument signature of vumat_pywrap() in src/materials/vumat_pywrap.f90.
 # Any mismatch in order, mutability, or contiguity is caught here before entering Fortran.
-_lib.vumat_pywrap.argtypes = [
+_VUMAT_ARGTYPES = [
     _int_ptr, _int_ptr, _int_ptr, _int_ptr, _int_ptr, _int_ptr, _int_ptr,  # nblock..lanneal
     _double_ptr, _double_ptr, _double_ptr, ctypes.c_char_p,                # steptime, totaltime, dt, cmname
     _f64_array, _f64_vector, _f64_vector, _f64_vector,                     # coordmp, charlength, props, density
@@ -59,7 +62,23 @@ _lib.vumat_pywrap.argtypes = [
     _f64_vector, _f64_array, _f64_array, _f64_array,                       # tempnew, stretchnew, defgradnew, fieldnew
     _f64_array, _f64_array, _f64_vector, _f64_vector,                      # stressnew, statenew, enerinternnew, enerinelasnew
 ]
-_lib.vumat_pywrap.restype = None
+
+
+def _get_lib(lib_path: str | None = None) -> ctypes.CDLL:
+    """
+    Load (once) and cache a compiled VUMAT shared library with C-ABI argtypes bound.
+
+    Allows multiple distinct VUMAT .so libraries (e.g., libvumat.so and libvumat_jc.so)
+    to coexist in the same Python session without reloading on every time step.
+    """
+    path = os.path.abspath(lib_path or _DEFAULT_LIB_PATH)
+    lib = _LIBS.get(path)
+    if lib is None:
+        lib = ctypes.CDLL(path)
+        lib.vumat_pywrap.argtypes = _VUMAT_ARGTYPES
+        lib.vumat_pywrap.restype = None
+        _LIBS[path] = lib
+    return lib
 
 
 class _VUMATWorkspace:
@@ -187,9 +206,10 @@ def vumat_update_block(
     stretchnew: np.ndarray | None = None,
     defgradnew: np.ndarray | None = None,
     fieldv: int = 0,
+    lib_path: str | None = None,
 ):
     """
-    Invoke the compiled 3D Fortran VUMAT for a block of NBLOCK quadrature points
+    Invoke a compiled 3D Fortran VUMAT for a block of NBLOCK quadrature points
     using persistent zero-copy buffers.
 
     Called by:
@@ -201,9 +221,9 @@ def vumat_update_block(
             density, dt, steptime, totaltime, cmname.
         Optional finite-strain / auxiliary fields:
             defgradold, defgradnew, stretchold, stretchnew, coordmp, tempold,
-            fieldold, relspininc, fieldv.
+            fieldold, relspininc, fieldv, lib_path.
 
-    Information sent to Fortran (_lib.vumat_pywrap -> VUMAT):
+    Information sent to Fortran (_get_lib(lib_path).vumat_pywrap -> VUMAT):
         Pointers to all persistent Fortran-contiguous arrays in _VUMATWorkspace,
         plus scalar arguments by reference and cmname as a null-terminated ASCII string.
 
@@ -263,10 +283,12 @@ def vumat_update_block(
     ws.dt_c.value = float(dt)
     cmname_c = ctypes.c_char_p(cmname.encode("ascii"))
 
+    lib = _get_lib(lib_path)
+
     t1 = time.perf_counter()
 
     # Cross the Python -> C -> Fortran boundary into vumat_pywrap.f90 -> VUMAT
-    _lib.vumat_pywrap(
+    lib.vumat_pywrap(
         ctypes.byref(ws.nblock_c),
         ctypes.byref(ws.ndir_c),
         ctypes.byref(ws.nshr_c),

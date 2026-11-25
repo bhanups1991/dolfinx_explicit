@@ -44,6 +44,7 @@ class VUMATMaterialModel(BaseMaterialModel):
         nstatev: int,
         cmname: str = "VUMAT_MAT",
         ndim: int = 2,
+        lib_path: str | None = None,
     ):
         """
         Called by:
@@ -78,6 +79,8 @@ class VUMATMaterialModel(BaseMaterialModel):
         # 3 direct + 3 shear components = [xx, yy, zz, xy, yz, zx]
         self.ndim_voigt = 6
         self.nshr = 3
+        
+        self.lib_path = lib_path
 
     @classmethod
     def from_deshpande_fleck(cls, material, ndim: int = 2) -> "VUMATMaterialModel":         # Returns a configured VUMATMaterialModel instance.
@@ -95,18 +98,22 @@ class VUMATMaterialModel(BaseMaterialModel):
         """
         props = np.array(
             [
-                material.elas_mod,   # PROPS(1)  : Young's modulus E
-                material.elas_pr,    # PROPS(2)  : Elastic Poisson's ratio nu
+                material.E,          # PROPS(1)  : Young's modulus E
+                material.nu,         # PROPS(2)  : Elastic Poisson's ratio nu
+                
                 material.plas_pr,    # PROPS(3)  : Plastic Poisson's ratio nu_p
                 material.alfa,       # PROPS(4)  : Deshpande-Fleck shape factor alpha
                 material.beta,       # PROPS(5)  : Hardening/flow scaling parameter beta
+                
                 material.rate_mu,    # PROPS(6)  : Peric viscosity parameter mu
                 material.rate_eta,   # PROPS(7)  : Peric rate-sensitivity exponent eta
+                
                 material.var_a,      # PROPS(8)  : Hardening constant A
                 material.var_b,      # PROPS(9)  : Hardening constant B
                 material.var_d,      # PROPS(10) : Hardening constant D
                 material.var_e,      # PROPS(11) : Hardening constant E
                 material.var_p,      # PROPS(12) : Hardening exponent p
+                
                 material.c1,         # PROPS(13) : Auxiliary hardening constant c1
                 material.c2,         # PROPS(14) : Auxiliary hardening constant c2
                 material.c3,         # PROPS(15) : Auxiliary hardening constant c3
@@ -123,6 +130,35 @@ class VUMATMaterialModel(BaseMaterialModel):
             ndim=ndim,
         )
 
+    @classmethod
+    def from_johnson_cook(
+        cls,
+        material,
+        E: float = 124.0e9,
+        nu: float = 0.34,
+        A: float = 90.0e6,
+        B: float = 292.0e6,
+        n: float = 0.31,
+        C: float = 0.025,
+        epsdot0: float = 1.0,
+        ndim: int = 3,
+        lib_path: str | None = None,
+    ) -> "VUMATMaterialModel":
+        """Factory for isothermal rate-dependent Johnson-Cook J2 plasticity (vumat_jc.f)."""
+        import os
+
+        if lib_path is None:
+            lib_path = os.path.join(os.path.dirname(__file__), "libvumat_jc.so")
+        props = np.array([E, nu, A, B, n, C, epsdot0], dtype=np.float64)
+        return cls(
+            material=material,
+            props=props,
+            nstatev=2,
+            cmname="JC_COPPER",
+            ndim=ndim,
+            lib_path=lib_path,
+        )
+    
     def stress_and_state_update(
         self,
         straininc_voigt,
@@ -202,6 +238,7 @@ class VUMATMaterialModel(BaseMaterialModel):
             defgradnew=defgradnew,
             fieldold=fieldold,
             relspininc=relspininc,
+            lib_path=self.lib_path,
         )
 
     def stress(self, strain, state):
