@@ -124,9 +124,9 @@ OMP_NUM_THREADS=2 mpirun -n 4 python3 scripts/explicit.py
 * [x] MPI-parallel explicit central-difference solver with cached DOLFINx/PETSc forms
 * [x] Initial Fortran `iso_c_binding` + Python `ctypes` `VUMAT` bridge
 * [x] Total Lagrangian finite-strain kinematics (`NLGEOM=ON`), dynamic CFL control, and single-element objectivity/loading tests
-* [ ] Large-deformation structural verification against Abaqus/Explicit (`NLGEOM=ON` / `NLGEOM=OFF`)
-* [ ] Model-agnostic `VUMAT` adapter, zero-copy buffer optimization, and `!$OMP PARALLEL DO` threading over `NBLOCK`
+* [x] Model-agnostic `VUMAT` adapter, zero-copy buffer optimization, and `!$OMP PARALLEL DO` threading over `NBLOCK`
 * [ ] Multi-model validation ($J_2$ plasticity + Deshpande–Fleck foam) and HPC MPI/OpenMP scaling benchmarks
+* [ ] Large-deformation structural verification against Abaqus/Explicit (`NLGEOM=ON` / `NLGEOM=OFF`)
 
 ---
 

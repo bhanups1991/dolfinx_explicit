@@ -1,3 +1,6 @@
+# ---
+# 2D Finite-Strain Kinematics
+# ---
 """
 Vectorized 2D plane-strain finite-strain kinematics for Total Lagrangian
 explicit dynamics with Abaqus VUMAT (Green-Naghdi co-rotational frame).
@@ -180,3 +183,186 @@ def corotational_to_pk1_2d(
     P[..., 2] = sig12 * F22 - sig22 * F12
     P[..., 3] = -sig12 * F21 + sig22 * F11
     return P, sigma_spatial
+
+
+# ----------------------------------------------------------------------------
+
+# ---
+# 3D Finite-Strain Kinematics (Batched SVD Polar Decomposition + Green-Naghdi)
+# ---
+
+def polar_decomposition_3d(F: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Vectorized 3D polar decomposition F = R @ U via batched SVD.
+
+    Parameters
+    ----------
+    F : ndarray, shape (..., 9)
+        Flattened row-major 3x3 deformation gradient.
+
+    Returns
+    -------
+    R : ndarray, shape (..., 9)
+        Proper orthogonal rotation tensor (det(R) = +1).
+    U : ndarray, shape (..., 9)
+        Symmetric positive-definite right stretch tensor.
+    J : ndarray, shape (...,)
+        Jacobian determinant det(F).
+    """
+    orig_shape = F.shape[:-1]
+    F_mat = F.reshape(*orig_shape, 3, 3)
+
+    W, s, Vt = np.linalg.svd(F_mat)
+    R_mat = W @ Vt
+
+    # Enforce det(R) = +1 in case of reflection
+    det_R = np.linalg.det(R_mat)
+    if np.any(det_R < 0.0):
+        W = W.copy()
+        s = s.copy()
+        mask = det_R < 0.0
+        W[mask, :, -1] *= -1.0
+        s[mask, -1] *= -1.0
+        R_mat = W @ Vt
+
+    # U = V @ diag(s) @ V^T
+    U_mat = np.swapaxes(Vt, -1, -2) @ (s[..., :, None] * Vt)
+    J = np.linalg.det(F_mat)
+
+    return R_mat.reshape(*orig_shape, 9), U_mat.reshape(*orig_shape, 9), J
+
+
+def corotational_strain_increment_3d(
+    F_old: np.ndarray, F_new: np.ndarray
+) -> np.ndarray:
+    """
+    3D Green-Naghdi co-rotational strain increment (Hughes & Winget, 1980)
+    in 6-component Abaqus VUMAT Voigt order [xx, yy, zz, xy, yz, zx]
+    (tensorial shear strain).
+    """
+    orig_shape = F_old.shape[:-1]
+    F_mid = 0.5 * (F_old + F_new)
+    F_mid_mat = F_mid.reshape(*orig_shape, 3, 3)
+    dF_mat = (F_new - F_old).reshape(*orig_shape, 3, 3)
+
+    # Spatial velocity-gradient increment: G = dF @ F_mid^{-1}
+    G = dF_mat @ np.linalg.inv(F_mid_mat)
+    dd = 0.5 * (G + np.swapaxes(G, -1, -2))
+
+    # Midpoint rotation R_mid and pull-back: d_eps_hat = R_mid^T @ dd @ R_mid
+    R_mid, _, _ = polar_decomposition_3d(F_mid)
+    R_mid_mat = R_mid.reshape(*orig_shape, 3, 3)
+    deps_hat = np.swapaxes(R_mid_mat, -1, -2) @ dd @ R_mid_mat
+
+    npts = int(np.prod(orig_shape))
+    deps_flat = deps_hat.reshape(npts, 3, 3)
+    straininc = np.empty((npts, 6), dtype=np.float64)
+    straininc[:, 0] = deps_flat[:, 0, 0]  # xx
+    straininc[:, 1] = deps_flat[:, 1, 1]  # yy
+    straininc[:, 2] = deps_flat[:, 2, 2]  # zz
+    straininc[:, 3] = deps_flat[:, 0, 1]  # xy
+    straininc[:, 4] = deps_flat[:, 1, 2]  # yz
+    straininc[:, 5] = deps_flat[:, 2, 0]  # zx
+    return straininc
+
+
+def pack_vumat_defgrad_3d(F: np.ndarray) -> np.ndarray:
+    """
+    Pack row-major 3x3 F into 3D Abaqus VUMAT 9-component order:
+    [F11, F22, F33, F12, F23, F31, F21, F32, F13].
+    """
+    F_flat = F.reshape(-1, 9)
+    out = np.empty((F_flat.shape[0], 9), dtype=np.float64)
+    out[:, 0] = F_flat[:, 0]  # F11
+    out[:, 1] = F_flat[:, 4]  # F22
+    out[:, 2] = F_flat[:, 8]  # F33
+    out[:, 3] = F_flat[:, 1]  # F12
+    out[:, 4] = F_flat[:, 5]  # F23
+    out[:, 5] = F_flat[:, 6]  # F31
+    out[:, 6] = F_flat[:, 3]  # F21
+    out[:, 7] = F_flat[:, 7]  # F32
+    out[:, 8] = F_flat[:, 2]  # F13
+    return out
+
+
+def pack_vumat_stretch_3d(U: np.ndarray) -> np.ndarray:
+    """
+    Pack row-major symmetric 3x3 U into 3D Abaqus VUMAT 6-component order:
+    [U11, U22, U33, U12, U23, U31].
+    """
+    U_flat = U.reshape(-1, 9)
+    out = np.empty((U_flat.shape[0], 6), dtype=np.float64)
+    out[:, 0] = U_flat[:, 0]                          # U11
+    out[:, 1] = U_flat[:, 4]                          # U22
+    out[:, 2] = U_flat[:, 8]                          # U33
+    out[:, 3] = 0.5 * (U_flat[:, 1] + U_flat[:, 3])   # U12
+    out[:, 4] = 0.5 * (U_flat[:, 5] + U_flat[:, 7])   # U23
+    out[:, 5] = 0.5 * (U_flat[:, 6] + U_flat[:, 2])   # U31
+    return out
+
+
+def corotational_to_pk1_3d(
+    stress_hat_voigt: np.ndarray, F_new: np.ndarray, R_new: np.ndarray, J_new: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Push forward 3D co-rotational Cauchy stress (sigma = R @ sigma_hat @ R^T)
+    and pull back to 3D First Piola-Kirchhoff stress (P = J * sigma @ F^{-T}).
+    """
+    orig_shape = F_new.shape[:-1]
+    s_hat = stress_hat_voigt.reshape(*orig_shape, 6)
+
+    s_mat = np.empty((*orig_shape, 3, 3), dtype=np.float64)
+    s_mat[..., 0, 0] = s_hat[..., 0]
+    s_mat[..., 1, 1] = s_hat[..., 1]
+    s_mat[..., 2, 2] = s_hat[..., 2]
+    s_mat[..., 0, 1] = s_mat[..., 1, 0] = s_hat[..., 3]
+    s_mat[..., 1, 2] = s_mat[..., 2, 1] = s_hat[..., 4]
+    s_mat[..., 2, 0] = s_mat[..., 0, 2] = s_hat[..., 5]
+
+    R_mat = R_new.reshape(*orig_shape, 3, 3)
+    F_mat = F_new.reshape(*orig_shape, 3, 3)
+
+    sigma_mat = R_mat @ s_mat @ np.swapaxes(R_mat, -1, -2)
+    F_inv_T = np.swapaxes(np.linalg.inv(F_mat), -1, -2)
+    P_mat = J_new[..., None, None] * (sigma_mat @ F_inv_T)
+
+    return P_mat.reshape(*orig_shape, 9), sigma_mat.reshape(*orig_shape, 9)
+
+
+# ---
+# Dimension-Dispatching Helpers (2D / 3D)
+# ---
+
+def polar_decomposition(F: np.ndarray, dim: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    return polar_decomposition_2d(F) if dim == 2 else polar_decomposition_3d(F)
+
+
+def corotational_strain_increment(F_old: np.ndarray, F_new: np.ndarray, dim: int) -> np.ndarray:
+    return corotational_strain_increment_2d(F_old, F_new) if dim == 2 else corotational_strain_increment_3d(F_old, F_new)
+
+
+def pack_vumat_defgrad(F: np.ndarray, dim: int) -> np.ndarray:
+    return pack_vumat_defgrad_2d(F) if dim == 2 else pack_vumat_defgrad_3d(F)
+
+
+def pack_vumat_stretch(U: np.ndarray, dim: int) -> np.ndarray:
+    return pack_vumat_stretch_2d(U) if dim == 2 else pack_vumat_stretch_3d(U)
+
+
+def corotational_to_pk1(
+    stress_hat_voigt: np.ndarray, F_new: np.ndarray, R_new: np.ndarray, J_new: np.ndarray, dim: int
+) -> tuple[np.ndarray, np.ndarray]:
+    if dim == 2:
+        return corotational_to_pk1_2d(stress_hat_voigt, F_new, R_new, J_new)
+    return corotational_to_pk1_3d(stress_hat_voigt, F_new, R_new, J_new)
+
+
+def min_principal_stretch(U: np.ndarray, dim: int) -> float:
+    """Return global minimum principal stretch lambda_min across all quadrature points."""
+    if dim == 2:
+        u11, u12, u22 = U[..., 0], 0.5 * (U[..., 1] + U[..., 2]), U[..., 3]
+        lam_min = 0.5 * (u11 + u22) - 0.5 * np.hypot(u11 - u22, 2.0 * u12)
+        return float(np.min(lam_min))
+    U_mat = U.reshape(-1, 3, 3)
+    eigvals = np.linalg.eigvalsh(U_mat)
+    return float(np.min(eigvals[:, 0]))

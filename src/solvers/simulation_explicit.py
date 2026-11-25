@@ -116,21 +116,13 @@ class FoamPlaneStrainSimulationExplicit:
                                 )
 
         n_cells = self.num_local_cells
-
-        # self.constitutive_state = {
-        #                                 "stress": np.zeros((n_cells, 6), dtype=np.float64),
-        #                                 "statev": np.zeros((n_cells, self.material_model.nstatev), dtype=np.float64),
-        #                                 "enerintern": np.zeros(n_cells, dtype=np.float64),
-        #                                 "enerinelas": np.zeros(n_cells, dtype=np.float64),
-        #                                 "density": np.full(n_cells, self.material.rho, dtype=np.float64),
-        #                             }
-        
+        n_qp = self.force_assembler.n_qp        
         self.constitutive_state = {
-                                        "stress": np.zeros((n_cells, 4, 6)),
-                                        "statev": np.zeros((n_cells, 4, self.material_model.nstatev)),
-                                        "enerintern": np.zeros((n_cells, 4)),
-                                        "enerinelas": np.zeros((n_cells, 4)),
-                                        "density": np.full((n_cells, 4), self.material.rho),
+                                        "stress": np.zeros((n_cells, n_qp, 6), dtype=np.float64),
+                                        "statev": np.zeros((n_cells, n_qp, self.material_model.nstatev), dtype=np.float64),
+                                        "enerintern": np.zeros((n_cells, n_qp), dtype=np.float64),
+                                        "enerinelas": np.zeros((n_cells, n_qp), dtype=np.float64),
+                                        "density": np.full((n_cells, n_qp), self.material.rho, dtype=np.float64),
                                     }
 
         

@@ -19,10 +19,13 @@ class FieldBuilder:
         self.element_degree = element_degree
 
     def build(self):
-        """Creates the function space and associated test/trial functions."""
-        # 2-component vector Lagrange space for plane strain
-        V = fem.functionspace(self.domain, ("Lagrange", self.element_degree, (2,)))
-        self.V = V              # store for later use (e.g. in force assembler)
+        """
+        Creates the vector displacement function space and associated test/trial functions.
+        Works for both 2D / 3D.
+        """
+        gdim = self.domain.geometry.dim
+        V = fem.functionspace(self.domain, ("Lagrange", self.element_degree, (gdim,)))
+        self.V = V
         u = fem.Function(V, name="u")
         v = ufl.TestFunction(V)
         du = ufl.TrialFunction(V)

@@ -18,11 +18,12 @@ from materials.vumat_material import VUMATMaterialModel
 from preprocessing.config import MaterialConfig
 
 from solvers.kinematics import (
-    polar_decomposition_2d,
-    corotational_strain_increment_2d,
-    pack_vumat_defgrad_2d,
-    pack_vumat_stretch_2d,
-    corotational_to_pk1_2d,
+    corotational_strain_increment,
+    corotational_to_pk1,
+    min_principal_stretch,
+    pack_vumat_defgrad,
+    pack_vumat_stretch,
+    polar_decomposition,
 )
 
 class ExplicitForceAssembler:
@@ -86,6 +87,11 @@ class ExplicitForceAssembler:
         self.sigma_q = fem.Function(self.W_sigma_q, name="sigma_quadrature")
         self.epsinc_q = fem.Function(self.W_sigma_q, name="epsinc_quadrature")
         
+        cell_map = self.domain.topology.index_map(self.domain.topology.dim)
+        num_cells_with_ghosts = cell_map.size_local + cell_map.num_ghosts
+        self.n_qp = self.sigma_q.x.array.size // (num_cells_with_ghosts * self.dim * self.dim)
+        self.nqp = self.n_qp
+        
         if not self.fields.finite_strain:
             self.epsinc_q_expression = fem.Expression(
                 self.epsinc_ufl,
@@ -119,14 +125,18 @@ class ExplicitForceAssembler:
         self.internal_form = fem.form(internal_ufl)
         self.f_int = petsc.assemble_vector(self.internal_form)
 
-        # external force
-        self.traction = fem.Constant(self.domain, dfx.default_scalar_type((0.0, 0.0)))
+        # external force (works in both 2D and 3D)
+        zero_vec = np.zeros(self.dim, dtype=dfx.default_scalar_type)
+        unit_x = np.zeros(self.dim, dtype=dfx.default_scalar_type)
+        unit_x[0] = 1.0
+
+        self.traction = fem.Constant(self.domain, zero_vec)
         self.external_ufl = ufl.dot(self.traction, self.v) * self.ds(PROXIMALEND)
         self.external_form = fem.form(self.external_ufl)
         self.f_ext = fem.petsc.assemble_vector(self.external_form)
 
         # precompute unit external force vector for fast scaling in time loop
-        self.traction.value[:] = dfx.default_scalar_type((1.0, 0.0))
+        self.traction.value[:] = unit_x
         with self.f_ext.localForm() as loc:
             loc.set(0.0)
         petsc.assemble_vector(self.f_ext, self.external_form)
@@ -134,7 +144,7 @@ class ExplicitForceAssembler:
         bs = self.fields.V.dofmap.index_map_bs
         n_owned_dofs = self.fields.V.dofmap.index_map.size_local * bs
         self.f_ext_unit_owned = self.f_ext.array[:n_owned_dofs].copy()
-        self.traction.value[:] = dfx.default_scalar_type((0.0, 0.0))
+        self.traction.value[:] = zero_vec
 
         # time-invariant lumped mass on reference configuration
         Q = fem.functionspace(self.domain, ("Lagrange", 1))
@@ -277,14 +287,14 @@ class ExplicitForceAssembler:
         enerinelas = constitutive_state["enerinelas"]
         density = constitutive_state["density"]
 
-        if enerintern.shape != (num_cells,4,):
+        if enerintern.shape != (num_cells, self.n_qp):
             print(enerintern.shape)
             raise ValueError("Internal energy array has incorrect cell count.")
 
-        if enerinelas.shape != (num_cells,4,):
+        if enerinelas.shape != (num_cells,self.n_qp):
             raise ValueError("Inelastic energy array has incorrect cell count.")
 
-        if density.shape != (num_cells,4,):
+        if density.shape != (num_cells, self.n_qp):
             raise ValueError("Density array has incorrect cell count.")
 
 
@@ -299,8 +309,10 @@ class ExplicitForceAssembler:
         # Optional field projections (only computed on save steps)
         if project_fields:
             self.eps_q.interpolate(self.eps_q_expression)
-            eps_q = self.eps_q.x.array.reshape(num_cells_with_ghosts, 4, 4)
-            eps_dg = self.eps_dg.x.array.reshape(num_cells_with_ghosts, 4)
+            n_comp = self.dim * self.dim
+            n_qp = self.sigma_q.x.array.size // (num_cells_with_ghosts * n_comp)
+            eps_q = self.eps_q.x.array.reshape(num_cells_with_ghosts, n_qp, n_comp)
+            eps_dg = self.eps_dg.x.array.reshape(num_cells_with_ghosts, n_comp)
 
             # Compute cell-average strain for owned cells only
             eps_dg[:num_cells, :] = np.mean(eps_q[:num_cells, :, :], axis=1)
@@ -324,7 +336,8 @@ class ExplicitForceAssembler:
         cell_map = self.domain.topology.index_map(self.domain.topology.dim)
         num_cells = cell_map.size_local
         num_cells_with_ghosts = num_cells + cell_map.num_ghosts
-        n_qp = 4
+        n_comp = self.dim * self.dim
+        n_qp = self.sigma_q.x.array.size // (num_cells_with_ghosts * n_comp)
 
         # evaluate kinematic increments at quadrature points
         vumat_kinematics = {}
@@ -332,52 +345,53 @@ class ExplicitForceAssembler:
         if self.fields.finite_strain:
             # evaluate updated deformation gradient on reference mesh
             self.F_q.interpolate(self.F_q_expression)
-            F_all = self.F_q.x.array.reshape(num_cells_with_ghosts, n_qp, 4)
+            F_all = self.F_q.x.array.reshape(num_cells_with_ghosts, n_qp, n_comp)
             F_new = F_all[:num_cells, :, :].copy()
 
             # initialize previous deformation gradient to identity on first step
             if "defgrad" not in constitutive_state:
-                F_init = np.zeros((num_cells, n_qp, 4), dtype=np.float64)
-                F_init[:, :, 0] = 1.0
-                F_init[:, :, 3] = 1.0
-                constitutive_state["defgrad"] = F_init
+                eye_flat = np.eye(self.dim, dtype=np.float64).reshape(1, 1, n_comp)
+                constitutive_state["defgrad"] = np.broadcast_to(
+                    eye_flat, (num_cells, n_qp, n_comp)
+                ).copy()
             F_old = constitutive_state["defgrad"]
 
             # polar decomposition and green-naghdi co-rotational strain increment
-            _, U_old, _ = polar_decomposition_2d(F_old)
-            R_new, U_new, J_new = polar_decomposition_2d(F_new)
-            
+            _, U_old, J_old = polar_decomposition(F_old, self.dim)
+            R_new, U_new, J_new = polar_decomposition(F_new, self.dim)
+
             # current midpoint density from mass conservation rho = rho_0 / J (holzapfel 2000 ch 4)
-            _, _, J_old = polar_decomposition_2d(F_old)
             J_mid = 0.5 * (J_old + J_new)
             density_current = self.material.rho / J_mid
-            
-            # closed-form minimum eigenvalue of symmetric 2x2 right stretch tensor
-            u11 = U_new[:, :, 0]
-            u22 = U_new[:, :, 3]
-            u12 = 0.5 * (U_new[:, :, 1] + U_new[:, :, 2])
-            tr_half = 0.5 * (u11 + u22)
-            rad = np.hypot(0.5 * (u11 - u22), u12)
-            self.lambda_min_local = float(np.min(tr_half - rad))
-            
-            straininc_voigt = corotational_strain_increment_2d(F_old, F_new)
 
-            vumat_kinematics["defgradold"] = pack_vumat_defgrad_2d(F_old)
-            vumat_kinematics["defgradnew"] = pack_vumat_defgrad_2d(F_new)
-            vumat_kinematics["stretchold"] = pack_vumat_stretch_2d(U_old)
-            vumat_kinematics["stretchnew"] = pack_vumat_stretch_2d(U_new)
+            # global minimum principal stretch for dynamic CFL scaling
+            self.lambda_min_local = min_principal_stretch(U_new, self.dim)
+
+            straininc_voigt = corotational_strain_increment(F_old, F_new, self.dim)
+
+            vumat_kinematics["defgradold"] = pack_vumat_defgrad(F_old, self.dim)
+            vumat_kinematics["defgradnew"] = pack_vumat_defgrad(F_new, self.dim)
+            vumat_kinematics["stretchold"] = pack_vumat_stretch(U_old, self.dim)
+            vumat_kinematics["stretchnew"] = pack_vumat_stretch(U_new, self.dim)
         else:
             # evaluate small-strain increments at quadrature points
             self.epsinc_q.interpolate(self.epsinc_q_expression)
-            epsinc_all = self.epsinc_q.x.array.reshape(num_cells_with_ghosts, n_qp, 4)
+            epsinc_all = self.epsinc_q.x.array.reshape(num_cells_with_ghosts, n_qp, n_comp)
             epsinc = epsinc_all[:num_cells, :, :]
 
-            # convert to vumat voigt notation with tensorial shear strain
+            # convert to 6-component vumat voigt notation [xx, yy, zz, xy, yz, zx]
             straininc_voigt = np.zeros((num_cells, n_qp, 6), dtype=np.float64)
-            straininc_voigt[:, :, 0] = epsinc[:, :, 0]
-            straininc_voigt[:, :, 1] = epsinc[:, :, 3]
-            straininc_voigt[:, :, 2] = 0.0
-            straininc_voigt[:, :, 3] = epsinc[:, :, 1]
+            if self.dim == 2:
+                straininc_voigt[:, :, 0] = epsinc[:, :, 0]  # xx
+                straininc_voigt[:, :, 1] = epsinc[:, :, 3]  # yy
+                straininc_voigt[:, :, 3] = epsinc[:, :, 1]  # xy
+            else:
+                straininc_voigt[:, :, 0] = epsinc[:, :, 0]  # xx
+                straininc_voigt[:, :, 1] = epsinc[:, :, 4]  # yy
+                straininc_voigt[:, :, 2] = epsinc[:, :, 8]  # zz
+                straininc_voigt[:, :, 3] = epsinc[:, :, 1]  # xy
+                straininc_voigt[:, :, 4] = epsinc[:, :, 5]  # yz
+                straininc_voigt[:, :, 5] = epsinc[:, :, 6]  # zx
             straininc_voigt = straininc_voigt.reshape(-1, 6)
 
         # read committed constitutive state
@@ -413,12 +427,12 @@ class ExplicitForceAssembler:
         stateold_voigt = stateold.reshape(-1, self.material_model.nstatev)
         enerinternold_voigt = enerinternold.reshape(-1)
         enerinelasold_voigt = enerinelasold.reshape(-1)
-        
+
         if self.fields.finite_strain:
             density_voigt = density_current.reshape(-1)
         else:
             density_voigt = density.reshape(-1)
-        
+
         stressnew_voigt, statenew, enerinternnew, enerinelasnew = (
             self.material_model.stress_and_state_update(
                 straininc_voigt=straininc_voigt,
@@ -440,30 +454,24 @@ class ExplicitForceAssembler:
         enerinternold_voigt[:] = enerinternnew
         enerinelasold_voigt[:] = enerinelasnew
 
-        sigma_q_all = self.sigma_q.x.array.reshape(num_cells_with_ghosts, n_qp, 4)
+        sigma_q_all = self.sigma_q.x.array.reshape(num_cells_with_ghosts, n_qp, n_comp)
         sigma_q = sigma_q_all[:num_cells, :, :]
-        sigma_dg_all = self.sigma_dg.x.array.reshape(num_cells_with_ghosts, 4)
+        sigma_dg_all = self.sigma_dg.x.array.reshape(num_cells_with_ghosts, n_comp)
         sigma_dg = sigma_dg_all[:num_cells, :]
 
         if self.fields.finite_strain:
             # commit deformation gradient and convert co-rotational stress to pk1 and spatial cauchy
             F_old[:] = F_new
-            P_new, sigma_spatial = corotational_to_pk1_2d(
-                stressnew_voigt, F_new, R_new, J_new
+            P_new, sigma_spatial = corotational_to_pk1(
+                stressnew_voigt, F_new, R_new, J_new, self.dim
             )
             sigma_q[:, :, :] = P_new
             sigma_dg[:, :] = np.mean(sigma_spatial, axis=1)
         else:
             # store small-strain stress at quadrature points and dg0 cell average
             stress = stressnew_voigt.reshape(num_cells, n_qp, 6)
-            sigma_q[:, :, 0] = stress[:, :, 0]
-            sigma_q[:, :, 1] = stress[:, :, 3]
-            sigma_q[:, :, 2] = stress[:, :, 3]
-            sigma_q[:, :, 3] = stress[:, :, 1]
-
-            sigma_dg[:, 0] = np.mean(stress[:, :, 0], axis=1)
-            sigma_dg[:, 1] = np.mean(stress[:, :, 3], axis=1)
-            sigma_dg[:, 2] = np.mean(stress[:, :, 3], axis=1)
-            sigma_dg[:, 3] = np.mean(stress[:, :, 1], axis=1)
+            voigt_to_tensor = [0, 3, 3, 1] if self.dim == 2 else [0, 3, 5, 3, 1, 4, 5, 4, 2]
+            sigma_q[:, :, :] = stress[:, :, voigt_to_tensor]
+            sigma_dg[:, :] = np.mean(sigma_q, axis=1)
 
         self.sigma_dg.x.scatter_forward()
