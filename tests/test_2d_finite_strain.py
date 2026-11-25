@@ -1,3 +1,15 @@
+"""
+2D finite-strain (NLGEOM=ON) single-element verification suite for Q1 quadrilaterals.
+
+Tests conducted:
+  1. test_finite_strain_rigid_body_rotation      -- Frame indifference (objectivity) under 45 deg rotation.
+  2. test_finite_strain_large_uniaxial_compression -- 60% nominal compression and deformed-area PK1 forces.
+  3. test_finite_strain_uniaxial_tension          -- 20% nominal tension and deformed-area PK1 force balance.
+  4. test_finite_strain_hydrostatic_compression   -- 30% equibiaxial plane-strain symmetry and PK1 tractions.
+  5. test_finite_strain_simple_shear              -- Finite shear (gamma=0.5) Green-Naghdi push-forward & PK1.
+  6. test_finite_strain_cyclic_loading_dissipation -- Non-negative plastic work and spring-back residual stress.
+"""
+
 import numpy as np
 from mpi4py import MPI
 from dolfinx import fem, mesh
@@ -10,7 +22,8 @@ from src.solvers.explicit_forces import ExplicitForceAssembler
 
 
 def _build_single_element_assembler(material: MaterialConfig):
-    # single 1m x 1m q1 quadrilateral element with finite_strain enabled
+    """Build a 1 m x 1 m finite-strain Q1 element coupled to vumat_df.f."""
+    # --- 1. Mesh and boundary tagging ---
     domain = mesh.create_unit_square(
         MPI.COMM_WORLD,
         1,
@@ -29,6 +42,7 @@ def _build_single_element_assembler(material: MaterialConfig):
         np.full(len(left_facets), PROXIMALEND, dtype=np.int32),
     )
 
+    # --- 2. Function spaces and cached weak forms ---
     fields = FieldBuilder(domain, element_degree=1, finite_strain=True)
     fields.build()
 
@@ -44,6 +58,7 @@ def _build_single_element_assembler(material: MaterialConfig):
     u = fem.Function(fields.V, name="u")
     assembler.build_cached_forms(u)
 
+    # --- 3. Quadrature-point state dictionary ---
     num_cells = domain.topology.index_map(domain.topology.dim).size_local
     n_qp = assembler.n_qp
     constitutive_state = {
@@ -57,28 +72,44 @@ def _build_single_element_assembler(material: MaterialConfig):
 
 
 def test_finite_strain_rigid_body_rotation(foam_material):
-    # verify zero stress and zero internal force under 45 degree rigid rotation
+    """
+    Verify material frame indifference (objectivity) under a 45 deg planar rotation.
+
+    Method: Imposes exact rigid-body rotation u = (Q(45 deg) - I) * X on a unit Q1
+    element and evaluates co-rotational VUMAT stress and assembled internal forces.
+    Passing criteria: Max co-rotational stress and nodal internal force < 1e-13 * E.
+    """
     fields, assembler, u, constitutive_state = _build_single_element_assembler(foam_material)
 
+    # --- 1. Impose exact 45-degree rigid-body rotation ---
     theta = np.deg2rad(45.0)
     c, s = np.cos(theta), np.sin(theta)
     u.interpolate(
         lambda x: np.vstack(((c - 1.0) * x[0] - s * x[1], s * x[0] + (c - 1.0) * x[1]))
     )
 
+    # --- 2. Evaluate constitutive update and internal force vector ---
     assembler.update_stress_with_vumat(dt=1.0e-6, constitutive_state=constitutive_state)
     f_int = assembler.assemble_internal_force()
 
-    # scale zero-stress tolerance by elastic modulus (machine precision)
+    # --- 3. Passing criteria: machine-precision zero spurious stress and force ---
     tol_stress = 1.0e-13 * assembler.material.E
     assert np.allclose(constitutive_state["stress"], 0.0, atol=tol_stress)
     assert np.allclose(f_int.array, 0.0, atol=tol_stress)
 
 
 def test_finite_strain_large_uniaxial_compression(foam_material):
-    # verify 60 percent nominal compression and deformed-area pk1 nodal forces
+    """
+    Verify 60% nominal uniaxial compression and deformed-area PK1 nodal forces.
+
+    Method: Drives F_11 from 1.0 to 0.4 over 200 uniform increments (F_22 = 1.0)
+    and integrates nodal internal forces on the right and top boundaries.
+    Passing criteria: Self-equilibrated forces (atol=1e-6), right-edge x-force
+    equals sig_xx * 1.0 (rtol=1e-6), and top-edge y-force equals F_11 * sig_yy (rtol=1e-6).
+    """
     fields, assembler, u, constitutive_state = _build_single_element_assembler(foam_material)
 
+    # --- 1. Incremental compressive loading to F_11 = 0.4 ---
     n_steps = 200
     target_disp = -0.6
     dt = 1.0e-6
@@ -93,13 +124,13 @@ def test_finite_strain_large_uniaxial_compression(foam_material):
             totaltime=step * dt,
         )
 
+    # --- 2. Assemble nodal internal forces ---
     f_int = assembler.assemble_internal_force()
     f_arr = f_int.array.reshape(-1, 2)
 
-    # verify nodal forces are self-equilibrated
+    # --- 3. Passing criteria: global equilibrium and exact PK1 boundary tractions ---
     assert np.allclose(np.sum(f_arr, axis=0), 0.0, atol=1e-6)
 
-    # verify exact pk1 tractions on deformed right and top edges
     F11 = 1.0 + target_disp
     sig_xx = np.mean(constitutive_state["stress"][:, :, 0])
     sig_yy = np.mean(constitutive_state["stress"][:, :, 1])
@@ -108,17 +139,25 @@ def test_finite_strain_large_uniaxial_compression(foam_material):
     right_nodes = np.isclose(coords[:, 0], 1.0)
     top_nodes = np.isclose(coords[:, 1], 1.0)
 
-    # right edge area is unchanged so total x-force equals sig_xx * 1.0
+    # Right edge length remains 1.0 -> total x-force equals sig_xx * 1.0
     assert np.isclose(np.sum(f_arr[right_nodes, 0]), sig_xx * 1.0, rtol=1e-6)
 
-    # top edge length shrinks to F11 so total y-force equals F11 * sig_yy
+    # Top edge length shrinks to F11 -> total y-force equals F11 * sig_yy
     assert np.isclose(np.sum(f_arr[top_nodes, 1]), F11 * sig_yy, rtol=1e-6)
 
 
 def test_finite_strain_uniaxial_tension(foam_material):
-    # verify 20 percent uniaxial tension and deformed-area pk1 nodal forces (holzapfel 2000 ch 3)
+    """
+    Verify 20% nominal uniaxial tension and deformed-area PK1 force balance (Holzapfel, 2000, Ch. 3).
+
+    Method: Drives F_11 from 1.0 to 1.2 over 100 increments (F_22 = 1.0) and checks
+    boundary traction integration against P = J * sigma * F^(-T).
+    Passing criteria: sig_xx > 0, self-equilibrium (atol=1e-6), right-edge x-force
+    equals sig_xx * 1.0 (rtol=1e-6), and top-edge y-force equals F_11 * sig_yy (rtol=1e-6).
+    """
     fields, assembler, u, constitutive_state = _build_single_element_assembler(foam_material)
 
+    # --- 1. Incremental tensile loading to F_11 = 1.2 ---
     n_steps = 100
     target_disp = 0.2
     dt = 1.0e-6
@@ -133,12 +172,13 @@ def test_finite_strain_uniaxial_tension(foam_material):
             totaltime=step * dt,
         )
 
+    # --- 2. Assemble nodal forces and check equilibrium ---
     f_int = assembler.assemble_internal_force()
     f_arr = f_int.array.reshape(-1, 2)
 
-    # verify nodal forces are self-equilibrated
     assert np.allclose(np.sum(f_arr, axis=0), 0.0, atol=1e-6)
 
+    # --- 3. Passing criteria: tensile stress sign and deformed-area PK1 tractions ---
     F11 = 1.0 + target_disp
     sig_xx = np.mean(constitutive_state["stress"][:, :, 0])
     sig_yy = np.mean(constitutive_state["stress"][:, :, 1])
@@ -149,15 +189,22 @@ def test_finite_strain_uniaxial_tension(foam_material):
     right_nodes = np.isclose(coords[:, 0], 1.0)
     top_nodes = np.isclose(coords[:, 1], 1.0)
 
-    # right edge area is unchanged and top edge stretches to F11 (holzapfel 2000 ch 3)
     assert np.isclose(np.sum(f_arr[right_nodes, 0]), sig_xx * 1.0, rtol=1e-6)
     assert np.isclose(np.sum(f_arr[top_nodes, 1]), F11 * sig_yy, rtol=1e-6)
 
 
 def test_finite_strain_hydrostatic_compression(foam_material):
-    # verify equibiaxial plane-strain compression symmetry and pk1 force balance (holzapfel 2000 ch 3)
+    """
+    Verify 30% equibiaxial plane-strain compression symmetry and PK1 force balance.
+
+    Method: Drives F_11 = F_22 from 1.0 to 0.7 over 150 increments and evaluates
+    in-plane normal stress symmetry, shear suppression, and deformed edge forces.
+    Passing criteria: sig_xx == sig_yy (rtol=1e-12), |sig_xy| < 1e-6, global force
+    balance (atol=1e-6), and edge forces equal F_diag * sig_ii (rtol=1e-6).
+    """
     fields, assembler, u, constitutive_state = _build_single_element_assembler(foam_material)
 
+    # --- 1. Incremental equibiaxial compression to F_11 = F_22 = 0.7 ---
     n_steps = 150
     target_disp = -0.3
     dt = 1.0e-6
@@ -172,6 +219,7 @@ def test_finite_strain_hydrostatic_compression(foam_material):
             totaltime=step * dt,
         )
 
+    # --- 2. Assemble nodal forces and inspect stress symmetry ---
     f_int = assembler.assemble_internal_force()
     f_arr = f_int.array.reshape(-1, 2)
 
@@ -182,7 +230,7 @@ def test_finite_strain_hydrostatic_compression(foam_material):
     sig_yy = np.mean(constitutive_state["stress"][:, :, 1])
     sig_xy = np.mean(constitutive_state["stress"][:, :, 3])
 
-    # in-plane isotropy requires sig_xx == sig_yy and zero shear
+    # --- 3. Passing criteria: isotropic normal stresses, zero shear, exact PK1 forces ---
     assert np.isclose(sig_xx, sig_yy, rtol=1e-12)
     assert np.isclose(sig_xy, 0.0, atol=1e-6)
 
@@ -190,15 +238,23 @@ def test_finite_strain_hydrostatic_compression(foam_material):
     right_nodes = np.isclose(coords[:, 0], 1.0)
     top_nodes = np.isclose(coords[:, 1], 1.0)
 
-    # both deformed edge lengths shrink to F_diag
     assert np.isclose(np.sum(f_arr[right_nodes, 0]), F_diag * sig_xx, rtol=1e-6)
     assert np.isclose(np.sum(f_arr[top_nodes, 1]), F_diag * sig_yy, rtol=1e-6)
 
 
 def test_finite_strain_simple_shear(foam_material):
-    # verify finite simple shear with green-naghdi rotation and pk1 traction (hughes & winget 1980, belytschko et al 2014 ch 4)
+    """
+    Verify finite simple shear with Green-Naghdi rotation and PK1 pull-back (Hughes & Winget, 1980).
+
+    Method: Imposes u_x = gamma * Y up to gamma_max = 0.5 over 200 steps, pushes
+    co-rotational stress forward via sigma = R * sigma_hat * R^T, and verifies
+    nodal forces against P = J * sigma * F^(-T).
+    Passing criteria: Self-equilibrium (atol=1e-6), top-edge forces (sig_xy, sig_yy),
+    and right-edge forces (sig_xx - gamma*sig_xy, sig_xy - gamma*sig_yy) within rtol=1e-6.
+    """
     fields, assembler, u, constitutive_state = _build_single_element_assembler(foam_material)
 
+    # --- 1. Incremental simple shear to gamma_max = 0.5 ---
     n_steps = 200
     gamma_max = 0.5
     dt = 1.0e-6
@@ -213,12 +269,12 @@ def test_finite_strain_simple_shear(foam_material):
             totaltime=step * dt,
         )
 
+    # --- 2. Assemble nodal forces and read spatial Cauchy stress ---
     f_int = assembler.assemble_internal_force()
     f_arr = f_int.array.reshape(-1, 2)
 
     assert np.allclose(np.sum(f_arr, axis=0), 0.0, atol=1e-6)
 
-    # read spatial cauchy stress pushed forward by R (sigma = R * sigma_hat * R^T)
     sig_spatial = assembler.sigma_dg.x.array[:4]
     sig_xx, sig_xy, _, sig_yy = sig_spatial
 
@@ -226,7 +282,7 @@ def test_finite_strain_simple_shear(foam_material):
     top_nodes = np.isclose(coords[:, 1], 1.0)
     right_nodes = np.isclose(coords[:, 0], 1.0)
 
-    # for F = [[1, gamma], [0, 1]], P = [[s_xx - gamma*s_xy, s_xy], [s_xy - gamma*s_yy, s_yy]] (holzapfel 2000 ch 3)
+    # --- 3. Passing criteria: exact PK1 components for F = [[1, gamma], [0, 1]] ---
     assert np.isclose(np.sum(f_arr[top_nodes, 0]), sig_xy, rtol=1e-6)
     assert np.isclose(np.sum(f_arr[top_nodes, 1]), sig_yy, rtol=1e-6)
     assert np.isclose(
@@ -238,7 +294,15 @@ def test_finite_strain_simple_shear(foam_material):
 
 
 def test_finite_strain_cyclic_loading_dissipation(foam_material):
-    # verify non-negative plastic dissipation and residual stress under compression-unloading cycle (deshpande & fleck 2000)
+    """
+    Verify thermodynamic plastic dissipation and residual stress under cyclic compaction.
+
+    Method: Compresses the foam element to 40% nominal strain (150 steps) and unloads
+    back to zero nominal displacement (150 steps) using Deshpande-Fleck plasticity.
+    Passing criteria: Specific inelastic energy is monotonically non-decreasing
+    (delta >= -1e-12), strictly positive at peak load, and leaves tensile residual
+    stress (sig_xx > 0) upon returning to u_x = 0.
+    """
     fields, assembler, u, constitutive_state = _build_single_element_assembler(foam_material)
 
     n_load = 150
@@ -249,7 +313,7 @@ def test_finite_strain_cyclic_loading_dissipation(foam_material):
     prev_inelas = 0.0
     step_count = 0
 
-    # compressive loading phase into plastic compaction
+    # --- 1. Compressive loading phase into plastic compaction ---
     for step in range(1, n_load + 1):
         step_count += 1
         ux_scale = target_disp * (step / n_load)
@@ -267,7 +331,7 @@ def test_finite_strain_cyclic_loading_dissipation(foam_material):
     inelas_at_peak = prev_inelas
     assert inelas_at_peak > 0.0
 
-    # unloading phase back to zero nominal displacement
+    # --- 2. Unloading phase back to zero nominal displacement ---
     for step in range(1, n_unload + 1):
         step_count += 1
         ux_scale = target_disp * (1.0 - step / n_unload)
@@ -282,6 +346,6 @@ def test_finite_strain_cyclic_loading_dissipation(foam_material):
         assert cur_inelas >= prev_inelas - 1e-12
         prev_inelas = cur_inelas
 
-    # returning to u = 0 after plastic compaction must produce tensile residual stress
+    # --- 3. Passing criteria: permanent compaction induces tensile residual stress ---
     sig_xx_final = float(np.mean(constitutive_state["stress"][:, :, 0]))
     assert sig_xx_final > 0.0

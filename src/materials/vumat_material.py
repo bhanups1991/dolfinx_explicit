@@ -23,11 +23,10 @@ Call chain and data flow during each explicit time step:
 
 import numpy as np
 
-from materials.base import BaseMaterialModel
 from materials.vumat_wrapper import vumat_update_block
 
 
-class VUMATMaterialModel(BaseMaterialModel):
+class VUMATMaterialModel:
     """
     Generic constitutive adapter bridging the DOLFINx explicit solver to any
     standard Abaqus/Explicit VUMAT subroutine.
@@ -66,7 +65,7 @@ class VUMATMaterialModel(BaseMaterialModel):
             ndim : int
                 Spatial dimension of the finite element mesh (2 for 2D plane strain, 3 for 3D).
         """
-        super().__init__(material)
+        
         self.material = material
 
         # Ensure PROPS is a contiguous 1D float64 vector for zero-copy ctypes passing
@@ -141,19 +140,32 @@ class VUMATMaterialModel(BaseMaterialModel):
         n: float = 0.31,
         C: float = 0.025,
         epsdot0: float = 1.0,
+        m: float = 0.0,
+        T_ref: float = 293.0,
+        T_melt: float = 1356.0,
+        cp: float = 383.0,
+        chi: float = 0.9,
         ndim: int = 3,
         lib_path: str | None = None,
     ) -> "VUMATMaterialModel":
-        """Factory for isothermal rate-dependent Johnson-Cook J2 plasticity (vumat_jc.f)."""
+        """Factory for isothermal (m=0) or adiabatic (m>0) Johnson-Cook J2 plasticity (vumat_jc.f)."""
         import os
 
         if lib_path is None:
             lib_path = os.path.join(os.path.dirname(__file__), "libvumat_jc.so")
-        props = np.array([E, nu, A, B, n, C, epsdot0], dtype=np.float64)
+        if m > 0.0:
+            props = np.array(
+                [E, nu, A, B, n, C, epsdot0, m, T_ref, T_melt, material.rho * cp, chi],
+                dtype=np.float64,
+            )
+            nstatev = 3
+        else:
+            props = np.array([E, nu, A, B, n, C, epsdot0], dtype=np.float64)
+            nstatev = 2
         return cls(
             material=material,
             props=props,
-            nstatev=2,
+            nstatev=nstatev,
             cmname="JC_COPPER",
             ndim=ndim,
             lib_path=lib_path,
@@ -241,15 +253,3 @@ class VUMATMaterialModel(BaseMaterialModel):
             lib_path=self.lib_path,
         )
 
-    def stress(self, strain, state):
-        """
-        Not used by the VUMAT workflow; present only to satisfy BaseMaterialModel's
-        abstract interface (which originally targeted UFL-based constitutive laws).
-        """
-        raise NotImplementedError("VUMATMaterialModel uses stress_and_state_update().")
-
-    def update_state(self, strain, state, dt):
-        """
-        Not used by the VUMAT workflow; state variables are integrated inside Fortran VUMAT.
-        """
-        raise NotImplementedError("VUMATMaterialModel updates state inside VUMAT.")

@@ -1,3 +1,12 @@
+"""
+Discrete energy conservation benchmark for 3D explicit central-difference time integration.
+
+Tests conducted:
+  1. test_3d_discrete_energy_conservation -- Verifies symplectic boundedness of total
+     mechanical energy (KE + IE) in a free-oscillating 3D finite-strain elastic Hex8 bar
+     (Belytschko et al., 2014, Ch. 6; Hughes, 2000).
+"""
+
 import numpy as np
 from mpi4py import MPI
 from petsc4py import PETSc
@@ -11,7 +20,14 @@ from src.solvers.explicit_forces import ExplicitForceAssembler
 
 
 def run_3d_elastic_bar_explicit(comm, n_steps: int = 250, dt: float = 1e-7):
-    """Run a 3D free-oscillating elastic bar with central-difference leapfrog."""
+    """
+    Integrate a 3D free-vibrating elastic Hex8 bar with lumped-mass central differences.
+
+    Initializes a 40 mm x 10 mm x 10 mm bar with sinusoidal axial velocity
+    v_x(X, 0) = 5.0 * sin(pi * X / L) m/s, advances n_steps using the half-step
+    leapfrog velocity scheme, and tracks MPI-reduced KE, IE, PD, and energy drift.
+    """
+    # --- 1. Build 3D Hex8 bar mesh and high-yield elastic material ---
     domain = mesh.create_box(
         comm,
         [[0.0, 0.0, 0.0], [0.04, 0.01, 0.01]],
@@ -23,7 +39,7 @@ def run_3d_elastic_bar_explicit(comm, n_steps: int = 250, dt: float = 1e-7):
     facet_tags = mesh.meshtags(domain, fdim, np.array([], dtype=np.int32), np.array([], dtype=np.int32))
 
     material = MaterialConfig(rho=8960.0, E=124.0e9, nu=0.34)
-    # High yield stress (100 GPa) to keep response strictly elastic
+    # High yield stress (100 GPa) keeps response strictly elastic
     model = VUMATMaterialModel.from_johnson_cook(
         material, E=124.0e9, nu=0.34, A=100.0e9, B=0.0, n=1.0, C=0.0, ndim=3
     )
@@ -39,7 +55,7 @@ def run_3d_elastic_bar_explicit(comm, n_steps: int = 250, dt: float = 1e-7):
     n_owned = fields.V.dofmap.index_map.size_local * bs
     m_owned = assembler.m_array[:n_owned]
 
-    # Smooth initial axial velocity v_x(x) = v0 * sin(pi * x / L)
+    # --- 2. Initialize smooth sinusoidal axial velocity mode ---
     coords = fields.V.tabulate_dof_coordinates()
     v_owned = np.zeros((fields.V.dofmap.index_map.size_local, 3), dtype=np.float64)
     v_owned[:, 0] = 5.0 * np.sin(np.pi * coords[: fields.V.dofmap.index_map.size_local, 0] / 0.04)
@@ -57,7 +73,7 @@ def run_3d_elastic_bar_explicit(comm, n_steps: int = 250, dt: float = 1e-7):
         "density": np.full((n_cells, assembler.n_qp), material.rho, dtype=np.float64),
     }
 
-    # Half-step velocity initialization (a_0 = 0 since initial stress is zero)
+    # --- 3. Explicit central-difference leapfrog loop ---
     v_half = v_owned.copy()
     max_rel_err = 0.0
 
@@ -90,6 +106,13 @@ def run_3d_elastic_bar_explicit(comm, n_steps: int = 250, dt: float = 1e-7):
 
 
 def test_3d_discrete_energy_conservation():
+    """
+    Verify discrete energy conservation over 250 explicit time steps in 3D.
+
+    Method: Runs the 3D elastic bar oscillator and monitors KE(t) + IE(t) vs. KE(0).
+    Passing criteria: KE_0 > 0, IE > 0, zero plastic dissipation (PD == 0), and
+    maximum relative total energy error max_n |KE^n + IE^n - KE^0| / KE^0 < 1e-3.
+    """
     ke0, ke, ie, pd, max_rel_err, _ = run_3d_elastic_bar_explicit(MPI.COMM_WORLD)
     assert ke0 > 0.0
     assert ie > 0.0

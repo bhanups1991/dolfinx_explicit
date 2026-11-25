@@ -1,3 +1,12 @@
+"""
+MPI domain-decomposition invariance verification for parallel explicit simulations.
+
+Tests conducted:
+  1. test_mpi_vs_serial_invariance -- Confirms that partitioning a 3D finite-strain
+     explicit simulation across 2 MPI ranks reproduces serial (1-rank) global energies
+     and displacement norms to machine precision.
+"""
+
 import json
 import shutil
 import subprocess
@@ -12,6 +21,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _run_mpi_case(nprocs: int) -> dict[str, float]:
+    """Execute 60 steps of the 3D elastic bar benchmark under mpirun -n <nprocs>."""
     script = (
         "import json; from mpi4py import MPI; "
         "from tests.test_energy_conservation import run_3d_elastic_bar_explicit; "
@@ -28,6 +38,14 @@ def _run_mpi_case(nprocs: int) -> dict[str, float]:
 
 @pytest.mark.skipif(shutil.which("mpirun") is None, reason="mpirun not available")
 def test_mpi_vs_serial_invariance():
+    """
+    Verify parallel MPI invariance between 1-rank and 2-rank execution.
+
+    Method: Runs run_3d_elastic_bar_explicit(..., n_steps=60) via subprocess under
+    mpirun -n 1 and mpirun -n 2, comparing MPI-reduced energies and displacement norm.
+    Passing criteria: |X_serial - X_mpi2| <= 1e-12 * max(1.0, |X_serial|) for ke0, ke,
+    ie, and u_l2 (skipped automatically if mpirun is not installed).
+    """
     res_1 = _run_mpi_case(1)
     res_2 = _run_mpi_case(2)
 

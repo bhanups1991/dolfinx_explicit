@@ -1,3 +1,14 @@
+"""
+3D finite-strain kinematics, element formulation (Hex8 & Tet4), and objectivity tests.
+
+Tests conducted:
+  1. test_3d_kinematics_polar_and_objectivity          -- 3D polar decomposition, zero rotational strain
+     increment, and PK1 pull-back P = J * sigma * F^(-T).
+  2. test_3d_hex8_single_element_uniaxial_compression -- 50% uniaxial compression on 8-QP Hex8 element.
+  3. test_3d_tet4_uniaxial_compression                -- 30% uniaxial compression on 4-QP Tet4 mesh.
+  4. test_3d_hex8_rigid_body_rotation                 -- End-to-end 3D Hex8 objectivity under 90 deg rotation.
+"""
+
 import numpy as np
 from mpi4py import MPI
 from petsc4py import PETSc
@@ -23,6 +34,16 @@ def _rotation_matrix_3d(axis: np.ndarray, theta: float) -> np.ndarray:
 
 
 def test_3d_kinematics_polar_and_objectivity():
+    """
+    Verify 3D polar decomposition, objective strain increment, and PK1 transformation.
+
+    Method: Constructs arbitrary 3D Rodrigues rotations F_old = R_1 and F_new = R_2,
+    recovers (R, U, J), evaluates incremental co-rotational strain, and pulls back
+    a hydrostatic co-rotational stress state.
+    Passing criteria: R = R_2, U = I, J = 1, lambda_min = 1, and |deps| < 1e-13;
+    spatial stress sigma = p*I and PK1 stress P = p*R_2 within atol=1e-12.
+    """
+    # --- 1. Polar decomposition of pure 3D rotation ---
     axis = np.array([1.0, 2.0, -1.5])
     R1 = _rotation_matrix_3d(axis, 0.7)
     R2 = _rotation_matrix_3d(axis, 1.9)
@@ -36,11 +57,11 @@ def test_3d_kinematics_polar_and_objectivity():
     assert np.isclose(J_rec.item(), 1.0, atol=1e-13)
     assert np.isclose(min_principal_stretch(U_rec, dim=3), 1.0, atol=1e-13)
 
-    # Pure 3D rigid rotation must produce zero co-rotational strain increment
+    # --- 2. Co-rotational strain increment under rigid rotation ---
     deps = corotational_strain_increment(F_old, F_new, dim=3)
     assert np.allclose(deps, 0.0, atol=1e-13)
 
-    # PK1 pull-back of a rotated hydrostatic stress sigma = p*I gives P = p*R
+    # --- 3. PK1 pull-back P = J * sigma * F^(-T) ---
     p = -10.0
     s_hat = np.array([[p, p, p, 0.0, 0.0, 0.0]])
     P, sigma = corotational_to_pk1(s_hat, F_new, R_rec, J_rec, dim=3)
@@ -49,6 +70,15 @@ def test_3d_kinematics_polar_and_objectivity():
 
 
 def test_3d_hex8_single_element_uniaxial_compression(foam_material):
+    """
+    Verify 3D Hex8 finite-strain elastoplastic compression up to 50% nominal strain.
+
+    Method: Drives a single 8-Gauss-point hexahedral unit cube to eps_x = -0.50 in 50
+    steps coupled to vumat_df.f and integrates global internal and plastic energies.
+    Passing criteria: n_qp == 8, sig_xx < 0, IE > 0, PD > 0, and minimum principal
+    stretch lambda_min == 0.5 within atol=1e-12.
+    """
+    # --- 1. Build 3D Hex8 unit cube and assembler ---
     domain = mesh.create_unit_cube(MPI.COMM_WORLD, 1, 1, 1, cell_type=mesh.CellType.hexahedron)
     fdim = domain.topology.dim - 1
     domain.topology.create_connectivity(fdim, domain.topology.dim)
@@ -73,7 +103,7 @@ def test_3d_hex8_single_element_uniaxial_compression(foam_material):
         "density": np.full((1, assembler.n_qp), material.rho, dtype=np.float64),
     }
 
-    # Drive 50% uniaxial compression along x in 50 increments
+    # --- 2. Incremental 50% uniaxial compression along x ---
     n_steps = 50
     dt = 1e-6
     coords = fields.V.tabulate_dof_coordinates()
@@ -91,6 +121,7 @@ def test_3d_hex8_single_element_uniaxial_compression(foam_material):
             totaltime=step * dt,
         )
 
+    # --- 3. Passing criteria: compressive stress, positive energies, exact stretch ---
     s_xx = np.mean(state["stress"][:, :, 0])
     ie, pd, _, _ = assembler.compute_internal_energy(state)
     assert s_xx < 0.0
@@ -100,6 +131,14 @@ def test_3d_hex8_single_element_uniaxial_compression(foam_material):
 
 
 def test_3d_tet4_uniaxial_compression(foam_material):
+    """
+    Verify 3D Tet4 finite-strain elastoplastic compression up to 30% nominal strain.
+
+    Method: Subdivides a unit cube into linear tetrahedra (4 quadrature points/cell)
+    and drives eps_x = -0.30 over 40 increments using vumat_df.f.
+    Passing criteria: n_qp == 4, sig_xx < 0, IE > 0, PD > 0, and lambda_min == 0.7 (atol=1e-12).
+    """
+    # --- 1. Build 3D Tet4 mesh and assembler ---
     domain = mesh.create_unit_cube(MPI.COMM_WORLD, 1, 1, 1, cell_type=mesh.CellType.tetrahedron)
     fdim = domain.topology.dim - 1
     domain.topology.create_connectivity(fdim, domain.topology.dim)
@@ -125,7 +164,7 @@ def test_3d_tet4_uniaxial_compression(foam_material):
         "density": np.full((n_cells, assembler.n_qp), material.rho, dtype=np.float64),
     }
 
-    # Drive 30% uniaxial compression along x in 40 increments
+    # --- 2. Incremental 30% uniaxial compression along x ---
     n_steps = 40
     dt = 1e-6
     coords = fields.V.tabulate_dof_coordinates()
@@ -140,6 +179,7 @@ def test_3d_tet4_uniaxial_compression(foam_material):
             dt=dt, constitutive_state=state, steptime=step * dt, totaltime=step * dt
         )
 
+    # --- 3. Passing criteria: compressive stress, positive energies, exact stretch ---
     s_xx = np.mean(state["stress"][:, :, 0])
     ie, pd, _, _ = assembler.compute_internal_energy(state)
     assert s_xx < 0.0
@@ -149,7 +189,15 @@ def test_3d_tet4_uniaxial_compression(foam_material):
 
 
 def test_3d_hex8_rigid_body_rotation(foam_material):
-    """Verify zero stress and zero nodal internal force under a 90-degree 3D rigid rotation."""
+    """
+    Verify end-to-end 3D Hex8 objectivity under an incremental 90 deg rotation.
+
+    Method: Rotates a 3D Hex8 cube by 90 deg about an oblique axis [1, 2, -1.5]^T in 20
+    increments, updates stress via vumat_df.f, and assembles PETSc internal forces.
+    Passing criteria: Max stress < 1e-12 * E, max nodal internal force < 1e-12 * E,
+    and minimum principal stretch lambda_min == 1.0 within atol=1e-12.
+    """
+    # --- 1. Build 3D Hex8 unit cube and assembler ---
     domain = mesh.create_unit_cube(MPI.COMM_WORLD, 1, 1, 1, cell_type=mesh.CellType.hexahedron)
     fdim = domain.topology.dim - 1
     domain.topology.create_connectivity(fdim, domain.topology.dim)
@@ -173,6 +221,7 @@ def test_3d_hex8_rigid_body_rotation(foam_material):
         "density": np.full((1, assembler.n_qp), material.rho, dtype=np.float64),
     }
 
+    # --- 2. Incremental 90-degree 3D rotation ---
     axis = np.array([1.0, 2.0, -1.5])
     coords = fields.V.tabulate_dof_coordinates()
     n_steps = 20
@@ -189,6 +238,7 @@ def test_3d_hex8_rigid_body_rotation(foam_material):
             dt=dt, constitutive_state=state, steptime=step * dt, totaltime=step * dt
         )
 
+    # --- 3. Assemble PETSc internal force vector ---
     with assembler.f_int.localForm() as loc:
         loc.set(0.0)
     petsc.assemble_vector(assembler.f_int, assembler.internal_form)
@@ -196,7 +246,7 @@ def test_3d_hex8_rigid_body_rotation(foam_material):
         addv=PETSc.InsertMode.ADD_VALUES, mode=PETSc.ScatterMode.REVERSE
     )
 
-    # Scale zero-stress and zero-force tolerances by elastic modulus (machine precision)
+    # --- 4. Passing criteria: zero spurious stress/force and unit principal stretch ---
     assert np.max(np.abs(state["stress"])) < 1e-12 * material.E
     assert np.max(np.abs(assembler.f_int.array)) < 1e-12 * material.E
     assert np.isclose(assembler.lambda_min_local, 1.0, atol=1e-12)

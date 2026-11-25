@@ -1,3 +1,14 @@
+"""
+Verification tests for the Johnson-Cook viscoplastic metal VUMAT (vumat_jc.f).
+
+Tests conducted:
+  1. test_vumat_jc_3d_hex8_uniaxial_plasticity -- Verifies finite-strain 3D Hex8
+     elastoplasticity for OFHC Copper (Johnson & Holmquist, 1988) against the analytical
+     rate-dependent Johnson-Cook yield surface.
+  2. test_openmp_chunking_invariance_jc        -- Verifies bit-for-bit determinism between
+     multi-threaded OpenMP chunked execution (nblock=512 > 128) and serial execution (nblock=1).
+"""
+
 import os
 import numpy as np
 from mpi4py import MPI
@@ -11,6 +22,17 @@ from src.solvers.explicit_forces import ExplicitForceAssembler
 
 
 def test_vumat_jc_3d_hex8_uniaxial_plasticity():
+    """
+    Verify 3D Hex8 finite-strain Johnson-Cook plasticity against the analytical yield locus.
+
+    Method: Drives a single 8-Gauss-point OFHC Copper hexahedral unit cube to 10%
+    uniaxial compressive strain over 100 increments (dt = 1 us) coupled to vumat_jc.f,
+    then compares the Cauchy von Mises stress against the Johnson-Cook flow stress.
+    Passing criteria: Accumulated equivalent plastic strain ep_bar > 0.05 and von Mises
+    stress q_vm matches (A + B * ep_bar^n) * (1 + C * ln(max(ep_dot/epsdot0, 1)))
+    within rtol=1e-6.
+    """
+    # --- 1. Build 3D Hex8 unit cube and OFHC Copper Johnson-Cook model ---
     domain = mesh.create_unit_cube(MPI.COMM_WORLD, 1, 1, 1, cell_type=mesh.CellType.hexahedron)
     fdim = domain.topology.dim - 1
     domain.topology.create_connectivity(fdim, domain.topology.dim)
@@ -35,7 +57,7 @@ def test_vumat_jc_3d_hex8_uniaxial_plasticity():
         "density": np.full((1, assembler.n_qp), material.rho, dtype=np.float64),
     }
 
-    # Drive 10% uniaxial compression in 100 steps (well into plasticity)
+    # --- 2. Drive 10% uniaxial compression in 100 steps (well into plasticity) ---
     n_steps = 100
     dt = 1e-6
     coords = fields.V.tabulate_dof_coordinates()
@@ -50,7 +72,7 @@ def test_vumat_jc_3d_hex8_uniaxial_plasticity():
             dt=dt, constitutive_state=state, steptime=step * dt, totaltime=step * dt
         )
 
-    # Verify von Mises stress matches Johnson-Cook yield surface
+    # --- 3. Passing criteria: von Mises stress matches Johnson-Cook yield surface ---
     s = state["stress"][0, 0]
     p = (s[0] + s[1] + s[2]) / 3.0
     d = np.array([s[0] - p, s[1] - p, s[2] - p, s[3], s[4], s[5]])
@@ -66,7 +88,15 @@ def test_vumat_jc_3d_hex8_uniaxial_plasticity():
 
 
 def test_openmp_chunking_invariance_jc():
-    """Verify nblock > 128 (OpenMP chunked path) matches nblock = 1 (direct path) bit-for-bit."""
+    """
+    Verify OpenMP chunking invariance (nblock=512 > 128 vs. nblock=1) for vumat_jc.f.
+
+    Method: Evaluates 512 identical elastoplastic quadrature points in parallel OpenMP
+    chunks via vumat_pywrap.f90 and compares every output array against a serial nblock=1 call.
+    Passing criteria: Bit-for-bit parity (atol=0.0, rtol=0.0) across Cauchy stress,
+    state variables (STATEV), specific internal energy, and specific inelastic energy.
+    """
+    # --- 1. Prepare 512 identical elastoplastic quadrature points ---
     lib_jc = os.path.join("src", "materials", "libvumat_jc.so")
     props = np.array([124.0e9, 0.34, 90.0e6, 292.0e6, 0.31, 0.025, 1.0], dtype=np.float64)
     nblock = 512
@@ -77,6 +107,7 @@ def test_openmp_chunking_invariance_jc():
     e_old = np.zeros(nblock, dtype=np.float64)
     rho = np.full(nblock, 8960.0, dtype=np.float64)
 
+    # --- 2. Execute OpenMP chunked path (nblock=512) vs. direct path (nblock=1) ---
     s_chunked, sdv_chunked, ie_chunked, pd_chunked = vumat_update_block(
         props=props, straininc=deps, stressold=s_old, stateold=sdv_old,
         enerinternold=e_old, enerinelasold=e_old, density=rho, dt=1e-6,
@@ -88,6 +119,7 @@ def test_openmp_chunking_invariance_jc():
         cmname="JC_COPPER", lib_path=lib_jc,
     )
 
+    # --- 3. Passing criteria: exact bit-for-bit determinism across threads ---
     assert np.allclose(s_chunked, s_ref[0], atol=0.0, rtol=0.0)
     assert np.allclose(sdv_chunked, sdv_ref[0], atol=0.0, rtol=0.0)
     assert np.allclose(ie_chunked, ie_ref[0], atol=0.0, rtol=0.0)

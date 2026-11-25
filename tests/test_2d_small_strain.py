@@ -1,3 +1,11 @@
+"""
+2D linearized small-strain (NLGEOM=OFF) elastic patch test on a Q1 quadrilateral.
+
+Tests conducted:
+  1. test_small_strain_single_element_uniaxial_elastic -- Analytical plane-strain Hooke's law
+     stresses and self-equilibrated nodal internal forces under small uniaxial strain.
+"""
+
 import numpy as np
 from mpi4py import MPI
 from dolfinx import fem, mesh
@@ -9,7 +17,16 @@ from src.solvers.explicit_forces import ExplicitForceAssembler
 
 
 def test_small_strain_single_element_uniaxial_elastic(foam_material):
-    # single 1m x 1m q1 quadrilateral element
+    """
+    Verify linearized plane-strain elasticity and internal force assembly on a unit Q1 cell.
+
+    Method: Imposes uniform small uniaxial compression eps_xx = -1e-5 (eps_yy = eps_xy = 0)
+    with finite_strain=False and evaluates stresses via vumat_df.f.
+    Passing criteria: sig_xx = (lam + 2*mu)*eps_xx and sig_yy = sig_zz = lam*eps_xx within
+    rtol=1e-6, |sig_xy| < 1e-6, global force self-equilibrium (atol=1e-8), and right-edge
+    total x-force equal to sig_xx * L_y (rtol=1e-6).
+    """
+    # --- 1. Mesh, boundary tags, and small-strain assembler ---
     domain = mesh.create_unit_square(
         MPI.COMM_WORLD,
         1,
@@ -17,7 +34,6 @@ def test_small_strain_single_element_uniaxial_elastic(foam_material):
         cell_type=mesh.CellType.quadrilateral,
     )
 
-    # tag left boundary x = 0 as proximal end for external force form
     fdim = domain.topology.dim - 1
     left_facets = mesh.locate_entities_boundary(
         domain, fdim, lambda x: np.isclose(x[0], 0.0)
@@ -45,12 +61,11 @@ def test_small_strain_single_element_uniaxial_elastic(foam_material):
     u = fem.Function(fields.V, name="u")
     assembler.build_cached_forms(u)
 
-    # apply small uniform uniaxial compression eps_xx = -1e-5
+    # --- 2. Apply uniform uniaxial elastic strain eps_xx = -1e-5 ---
     eps_xx = -1.0e-5
     assembler.du.interpolate(lambda x: np.vstack((eps_xx * x[0], np.zeros_like(x[1]))))
     u.x.array[:] = assembler.du.x.array[:]
 
-    # initialize zero constitutive state for 1 cell and 4 gauss points
     num_cells = domain.topology.index_map(domain.topology.dim).size_local
     n_qp = assembler.n_qp
     constitutive_state = {
@@ -64,7 +79,7 @@ def test_small_strain_single_element_uniaxial_elastic(foam_material):
     assembler.update_stress_with_vumat(dt=1.0e-7, constitutive_state=constitutive_state)
     f_int = assembler.assemble_internal_force()
 
-    # analytical plane-strain hooke's law stresses
+    # --- 3. Passing criteria: analytical Lame stresses and boundary force balance ---
     E, nu = material.E, material.nu
     lam = E * nu / ((1.0 + nu) * (1.0 - 2.0 * nu))
     mu = E / (2.0 * (1.0 + nu))
@@ -78,11 +93,9 @@ def test_small_strain_single_element_uniaxial_elastic(foam_material):
     assert np.allclose(stress[:, :, 2], sig_zz_exact, rtol=1e-6)
     assert np.allclose(stress[:, :, 3], 0.0, atol=1e-6)
 
-    # verify nodal internal forces are self-equilibrated
     f_arr = f_int.array.reshape(-1, 2)
     assert np.allclose(np.sum(f_arr, axis=0), 0.0, atol=1e-8)
 
-    # verify total x-force on right edge equals sig_xx * L_y
     coords = fields.V.tabulate_dof_coordinates()
     right_nodes = np.isclose(coords[:, 0], 1.0)
     assert np.isclose(np.sum(f_arr[right_nodes, 0]), sig_xx_exact * 1.0, rtol=1e-6)

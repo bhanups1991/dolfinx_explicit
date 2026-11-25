@@ -24,6 +24,7 @@ from solvers.kinematics import (
     pack_vumat_defgrad,
     pack_vumat_stretch,
     polar_decomposition,
+    apply_f_bar,
 )
 
 class ExplicitForceAssembler:
@@ -35,13 +36,33 @@ class ExplicitForceAssembler:
     - External force from scalar traction on the PROXIMALEND boundary.
     """
 
-    def __init__(self, domain, facet_tags, fields: FieldBuilder, material_model: VUMATMaterialModel, material: MaterialConfig):
+    def __init__(self, domain, facet_tags, 
+                 fields: FieldBuilder, 
+                 material_model: VUMATMaterialModel, 
+                 material: MaterialConfig, 
+                 f_bar: bool = False,
+                 bulk_viscosity: bool = False,
+                 b1: float = 0.06,
+                 b2: float = 1.2
+                 ):
         self.domain = domain
         self.facet_tags = facet_tags
         self.fields = fields
         self.material = material
         self.material_model = material_model
-
+        self.f_bar = f_bar
+        self.bulk_viscosity = bulk_viscosity
+        self.b1 = b1
+        self.b2 = b2
+        
+        # Dilatational wave speed c_d and reference element charaacteristic length L_e
+        E, nu, rho = material.E, material.nu, material.rho
+        self.c_d = float(np.sqrt(E * (1.0 - nu) / (rho * (1.0 + nu) * (1.0 - 2.0 * nu))))
+        tdim = domain.topology.dim
+        n_cells = domain.topology.index_map(tdim).size_local
+        h_circ = domain.h(tdim, np.arange(n_cells, dtype=np.int32))
+        self.L_e_cells = (h_circ / np.sqrt(tdim))[:, None] # (n_cells, 1), approx edge length
+        
         self.dx = ufl.Measure("dx", domain=self.domain)
         self.ds = ufl.Measure("ds", domain=self.domain, subdomain_data=self.facet_tags)
         self.dim = self.domain.geometry.dim
@@ -49,6 +70,7 @@ class ExplicitForceAssembler:
         
         # minimum principal stretch across locally owned quadrature points (holzapfel 2000 ch 2)
         self.lambda_min_local = 1.0
+        
         
     def build_cached_forms(self, u):
         """
@@ -347,6 +369,10 @@ class ExplicitForceAssembler:
             self.F_q.interpolate(self.F_q_expression)
             F_all = self.F_q.x.array.reshape(num_cells_with_ghosts, n_qp, n_comp)
             F_new = F_all[:num_cells, :, :].copy()
+            
+            F_raw = F_new
+            if self.f_bar:
+                F_new, J_bar = apply_f_bar(F_raw, dim=self.domain.geometry.dim)
 
             # initialize previous deformation gradient to identity on first step
             if "defgrad" not in constitutive_state:
@@ -460,10 +486,34 @@ class ExplicitForceAssembler:
         sigma_dg = sigma_dg_all[:num_cells, :]
 
         if self.fields.finite_strain:
-            # commit deformation gradient and convert co-rotational stress to pk1 and spatial cauchy
+            # Commit (projected) deformation gradient
             F_old[:] = F_new
+
+            # Optional linear + quadratic bulk viscosity (excluded from VUMAT state)
+            if self.bulk_viscosity and dt > 0.0:
+                rho_qp = constitutive_state["density"]  # (n_cells, n_qp)
+                eps_v_dot = (
+                    straininc_voigt[..., 0]
+                    + straininc_voigt[..., 1]
+                    + straininc_voigt[..., 2]
+                ).reshape(rho_qp.shape) / dt
+                L_e = self.L_e_cells * (J_new.reshape(rho_qp.shape) ** (1.0 / self.dim))
+                p_lin = self.b1 * rho_qp * self.c_d * L_e * eps_v_dot
+                eps_v_comp = np.minimum(eps_v_dot, 0.0)
+                p_quad = -(self.b2 ** 2) * rho_qp * (L_e ** 2) * (eps_v_comp ** 2)
+                p_bv = (p_lin + p_quad).reshape(stressnew_voigt.shape[:-1])
+
+                stress_for_pk1 = stressnew_voigt.copy()
+                stress_for_pk1[..., 0] += p_bv
+                stress_for_pk1[..., 1] += p_bv
+                stress_for_pk1[..., 2] += p_bv
+            else:
+                stress_for_pk1 = stressnew_voigt
+
+            F_pullback = F_raw if self.f_bar else F_new
+            J_pullback = J_bar if self.f_bar else J_new
             P_new, sigma_spatial = corotational_to_pk1(
-                stressnew_voigt, F_new, R_new, J_new, self.dim
+                stress_for_pk1, F_pullback, R_new, J_pullback, self.dim
             )
             sigma_q[:, :, :] = P_new
             sigma_dg[:, :] = np.mean(sigma_spatial, axis=1)

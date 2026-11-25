@@ -366,3 +366,32 @@ def min_principal_stretch(U: np.ndarray, dim: int) -> float:
     U_mat = U.reshape(-1, 3, 3)
     eigvals = np.linalg.eigvalsh(U_mat)
     return float(np.min(eigvals[:, 0]))
+
+def apply_f_bar(F_flat: np.ndarray, dim: int = 3) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Apply cell-wise F-bar projection (de Souza Neto et al., 1996) to eliminate
+    volumetric locking in nearly incompressible Hex8/Quad4 elements.
+
+    Parameters
+    ----------
+    F_flat : ndarray, shape (n_cells, n_qp, dim*dim)
+    dim    : int (2 or 3)
+
+    Returns
+    -------
+    F_bar_flat : ndarray, shape (n_cells, n_qp, dim*dim)
+    J_bar      : ndarray, shape (n_cells, n_qp)
+    """
+    n_cells, n_qp, _ = F_flat.shape
+    F = F_flat.reshape(n_cells, n_qp, dim, dim)
+    J = np.linalg.det(F)  # ->(n_cells, n_qp)
+    # diagnostic on svd failure in taylor impact benchmark
+    if np.any(J <= 0.0):
+        raise ValueError(
+            f"Element inversion in apply_f_bar: min(J)={J.min():.4e}, max(J)={J.max():.4e}"
+        )
+    J_bar_cell = np.mean(J, axis=1, keepdims=True)  # exact for uniform Gauss weights
+    scale = (J_bar_cell / J) ** (1.0 / dim)
+    F_bar = F * scale[..., None, None]
+    J_bar = np.broadcast_to(J_bar_cell, (n_cells, n_qp)).copy()
+    return F_bar.reshape(n_cells, n_qp, dim * dim), J_bar
