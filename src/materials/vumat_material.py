@@ -170,6 +170,30 @@ class VUMATMaterialModel:
             ndim=ndim,
             lib_path=lib_path,
         )
+        
+    @classmethod
+    def from_neo_hookean(
+        cls,
+        material,
+        E: float = 17.0e6,
+        nu: float = 0.45,
+        ndim: int = 3,
+        lib_path: str | None = None,
+    ) -> "VUMATMaterialModel":
+        """Factory for compressible Neo-Hookean hyperelasticity (vumat_nh.f)."""
+        import os
+
+        if lib_path is None:
+            lib_path = os.path.join(os.path.dirname(__file__), "libvumat_nh.so")
+        props = np.array([E, nu], dtype=np.float64)
+        return cls(
+            material=material,
+            props=props,
+            nstatev=1,
+            cmname="NEO_HOOKEAN",
+            ndim=ndim,
+            lib_path=lib_path,
+        )
     
     def stress_and_state_update(
         self,
