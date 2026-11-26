@@ -1,6 +1,8 @@
 ! ============================================================================
+! A custom Fortran wrapper function written to expose the underlying VUMAT to Python.
+! 
 ! Fortran-C interoperability bridge between Python/ctypes and Abaqus VUMAT.
-!
+! 
 ! Call chain and data flow during each explicit time step:
 !   1. vumat_update_block()           [src/materials/vumat_wrapper.py]
 !        |  Passes raw C pointers to persistent Fortran-contiguous (order="F")

@@ -32,7 +32,11 @@ release_note.md
 .vscode/
 
 # Parent-repo postprocessing & scripts (excluded for now)
-src/postprocessing/
+src/postprocessing/*
+!src/postprocessing/__init__.py
+!src/postprocessing/io.py
+
 scripts/*
 !scripts/explicit.py
+
 TODO.md
