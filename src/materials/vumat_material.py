@@ -21,9 +21,95 @@ Call chain and data flow during each explicit time step:
     ExplicitForceAssembler for PK1 pull-back and internal nodal force assembly.
 """
 
-import numpy as np
 
 from materials.vumat_wrapper import vumat_update_block
+
+from typing import Optional
+import numpy as np
+
+
+class VUMATMaterialError(RuntimeError):
+    """Raised when VUMAT material parameters or returned stress/state arrays are invalid."""
+
+
+def validate_vumat_configuration(
+    *,
+    props: Optional[np.ndarray] = None,
+    nstatev: Optional[int] = None,
+    rho: Optional[float] = None,
+    E: Optional[float] = None,
+    nu: Optional[float] = None,
+) -> None:
+    """
+    Validate VUMAT material constants, props array, and state-variable count.
+    Raises ValueError with an actionable suggestion when invalid values are detected.
+    """
+    # Validate optional continuum constants if supplied
+    if rho is not None and (not np.isfinite(rho) or float(rho) <= 0.0):
+        raise ValueError(
+            f"[ABORT][vumat_material] Invalid density rho={rho}. "
+            "Suggestion: set density rho > 0 before constructing the material model."
+        )
+    if E is not None and (not np.isfinite(E) or float(E) <= 0.0):
+        raise ValueError(
+            f"[ABORT][vumat_material] Invalid elastic modulus E={E}. "
+            "Suggestion: set elastic modulus E > 0 before constructing the material model."
+        )
+    if nu is not None and (not np.isfinite(nu) or abs(float(nu)) >= 0.5):
+        raise ValueError(
+            f"[ABORT][vumat_material] Invalid Poisson's ratio nu={nu} (must satisfy |nu| < 0.5). "
+            "Suggestion: choose nu in (-1.0, 0.5) appropriate for the constitutive model."
+        )
+
+    # Validate VUMAT material property array finiteness
+    if props is not None:
+        props_arr = np.asarray(props, dtype=np.float64)
+        if props_arr.size > 0 and not np.all(np.isfinite(props_arr)):
+            raise ValueError(
+                "[ABORT][vumat_material] Non-finite (NaN/Inf) value found in VUMAT props array. "
+                "Suggestion: check all material parameters/constants passed into VUMAT props."
+            )
+
+    # Validate state variable count nstatev
+    if nstatev is not None and int(nstatev) < 0:
+        raise ValueError(
+            f"[ABORT][vumat_material] Negative nstatev={nstatev}. "
+            "Suggestion: set nstatev >= 0."
+        )
+
+
+def check_vumat_outputs_finite(
+    stress_new: Optional[np.ndarray],
+    state_new: Optional[np.ndarray] = None,
+    *,
+    step: int = -1,
+    t: float = 0.0,
+) -> None:
+    """
+    Verify that updated stress and state-variable arrays returned by VUMAT are finite.
+    Intended to be called on diagnostic strides or when a downstream check flags an issue
+    so normal hot-loop overhead remains negligible.
+    """
+    bad_stress = (
+        stress_new is not None
+        and np.asarray(stress_new).size > 0
+        and not np.all(np.isfinite(stress_new))
+    )
+    bad_state = (
+        state_new is not None
+        and np.asarray(state_new).size > 0
+        and not np.all(np.isfinite(state_new))
+    )
+    if bad_stress or bad_state:
+        target = "stressNew" if bad_stress else "stateNew"
+        raise VUMATMaterialError(
+            f"[ABORT][vumat_material] Non-finite (NaN/Inf) entries in {target} "
+            f"at step={step}, t={t:.3e} s. "
+            "Suggestion: reduce time step / CFL, verify VUMAT subroutine parameters "
+            "and strain increments, or inspect severely distorted elements."
+        )
+
+
 
 
 class VUMATMaterialModel:
@@ -80,6 +166,15 @@ class VUMATMaterialModel:
         self.nshr = 3
         
         self.lib_path = lib_path
+        
+        # Validate material properties, continuum parameters, and nstatev during model setup
+        validate_vumat_configuration(
+            props=getattr(self, "props", None),
+            nstatev=getattr(self, "nstatev", None),
+            rho=getattr(material, "rho", None) if material is not None else None,
+            E=getattr(material, "E", None) if material is not None else None,
+            nu=getattr(material, "nu", None) if material is not None else None,
+        )
 
     @classmethod
     def from_deshpande_fleck(cls, material, ndim: int = 2) -> "VUMATMaterialModel":         # Returns a configured VUMATMaterialModel instance.
@@ -254,7 +349,8 @@ class VUMATMaterialModel:
             (Note: returned arrays are views into persistent buffers owned by vumat_wrapper;
              ExplicitForceAssembler copies them into constitutive_state before the next step.)
         """
-        return vumat_update_block(
+        
+        stressnew_voigt, statenew, enerinternnew, enerinelasnew = vumat_update_block(
             props=self.props,
             straininc=straininc_voigt,
             stressold=stressold_voigt,
@@ -276,4 +372,13 @@ class VUMATMaterialModel:
             relspininc=relspininc,
             lib_path=self.lib_path,
         )
+
+        # Guard against non-finite stress or state variables returned by the Fortran VUMAT
+        check_vumat_outputs_finite(
+            stressnew_voigt,
+            statenew,
+            step=-1,
+            t=float(totaltime),
+        )
+        return stressnew_voigt, statenew, enerinternnew, enerinelasnew
 

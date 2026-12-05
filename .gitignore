@@ -40,3 +40,6 @@ scripts/*
 !scripts/explicit.py
 
 TODO.md
+
+# Local toy problems & outreach benchmarks
+toys/

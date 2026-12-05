@@ -12,8 +12,88 @@ References:
 """
 
 from __future__ import annotations
-import numpy as np
 
+from typing import Literal, Optional, Tuple
+import numpy as np
+from mpi4py import MPI
+
+StressRateMode = Literal["green_naghdi", "jaumann"]
+
+
+class ElementInversionError(RuntimeError):
+    """Raised when an element or quadrature point inverts (J <= 0 or det(F_bar) <= 0)."""
+
+
+def _cell_centroids_ref(domain, cell_indices: np.ndarray) -> np.ndarray:
+    """Return reference coordinates (N, gdim) for local cell indices."""
+    idx = np.asarray(cell_indices, dtype=np.int32)
+    if idx.size == 0:
+        return np.empty((0, domain.geometry.dim), dtype=np.float64)
+    # DOLFINx cell midpoint from geometry DOFs
+    coords = domain.geometry.x
+    dofmap = domain.geometry.dofmap
+    gdim = domain.geometry.dim
+    out = np.zeros((idx.size, gdim), dtype=np.float64)
+    for k, c in enumerate(idx):
+        gdofs = np.asarray(dofmap[int(c)], dtype=np.int32).ravel()
+        if gdofs.size > 0:
+            out[k] = coords[gdofs, :gdim].mean(axis=0)
+    return out
+
+
+def check_jacobian_validity(
+    det_j: np.ndarray,
+    *,
+    domain=None,
+    cell_ids: Optional[np.ndarray] = None,
+    step: int = -1,
+    t: float = 0.0,
+    stage: str = "F",
+    comm: MPI.Comm = MPI.COMM_WORLD,
+) -> None:
+    """MPI-safe check for non-positive Jacobians (det <= 0); aborts with local cell & coords."""
+    local_bad = int(np.any(~np.isfinite(det_j) | (det_j <= 0.0)))
+    global_bad = int(comm.allreduce(local_bad, op=MPI.LOR))
+    if not global_bad:
+        return
+
+    msg_parts = [f"[ABORT][kinematics:{stage}] Element inversion/non-finite Jacobian at step={step}, t={t:.3e} s."]
+    if local_bad:
+        bad_mask = ~np.isfinite(det_j) | (det_j <= 0.0)
+        flat_idx = int(np.flatnonzero(bad_mask)[0])
+        bad_val = float(det_j.ravel()[flat_idx])
+        if cell_ids is not None and len(cell_ids) > flat_idx:
+            c_id = int(cell_ids[flat_idx])
+        elif det_j.ndim >= 2 and det_j.shape[-1] > 0:
+            c_id = flat_idx // int(det_j.shape[-1])
+        else:
+            c_id = flat_idx
+
+        if domain is not None:
+            n_loc_cells = int(domain.topology.index_map(domain.topology.dim).size_local)
+            if n_loc_cells <= 0:
+                c_id = -1
+            elif c_id >= n_loc_cells:
+                c_id = 0
+
+        loc_str = f"rank={comm.rank}, cell={c_id}, det={bad_val:.3e}"
+        if domain is not None and c_id >= 0:
+            pts = _cell_centroids_ref(domain, np.array([c_id], dtype=np.int32))
+            if pts.shape[0] > 0:
+                xyz = ", ".join(f"{v:.3e}" for v in pts[0])
+                loc_str += f", x_ref=({xyz})"
+        msg_parts.append(loc_str)
+
+    # Broadcast first offending rank's message so rank 0 always prints a complete diagnostic
+    origin = comm.allreduce(comm.rank if local_bad else comm.size, op=MPI.MIN)
+    detail = comm.bcast(msg_parts[-1] if comm.rank == origin else "", root=origin)
+    if comm.rank == 0:
+        raise ElementInversionError(
+            f"{msg_parts[0]} {detail} "
+            "Suggestion: reduce CFL (e.g., 0.3-0.5), enable/increase bulk viscosity, "
+            "or inspect high-distortion cells/boundary conditions."
+        )
+    comm.Barrier()
 
 def polar_decomposition_2d(F: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
@@ -367,7 +447,15 @@ def min_principal_stretch(U: np.ndarray, dim: int) -> float:
     eigvals = np.linalg.eigvalsh(U_mat)
     return float(np.min(eigvals[:, 0]))
 
-def apply_f_bar(F_flat: np.ndarray, dim: int = 3) -> tuple[np.ndarray, np.ndarray]:
+def apply_f_bar(
+    F_flat: np.ndarray,
+    dim: int = 3,
+    domain=None,
+    cell_ids=None,
+    step=-1,
+    t=0.0,
+    comm=MPI.COMM_WORLD,
+) -> tuple[np.ndarray, np.ndarray]:
     """
     Apply cell-wise F-bar projection (de Souza Neto et al., 1996) to eliminate
     volumetric locking in nearly incompressible Hex8/Quad4 elements.
@@ -384,14 +472,91 @@ def apply_f_bar(F_flat: np.ndarray, dim: int = 3) -> tuple[np.ndarray, np.ndarra
     """
     n_cells, n_qp, _ = F_flat.shape
     F = F_flat.reshape(n_cells, n_qp, dim, dim)
-    J = np.linalg.det(F)  # ->(n_cells, n_qp)
-    # diagnostic on svd failure in taylor impact benchmark
-    if np.any(J <= 0.0):
-        raise ValueError(
-            f"Element inversion in apply_f_bar: min(J)={J.min():.4e}, max(J)={J.max():.4e}"
-        )
+    J = np.linalg.det(F)  # -> (n_cells, n_qp)
+
+    check_jacobian_validity(
+        J,
+        domain=domain,
+        cell_ids=cell_ids,
+        step=step,
+        t=t,
+        stage="apply_f_bar:J",
+        comm=comm,
+    )
+
     J_bar_cell = np.mean(J, axis=1, keepdims=True)  # exact for uniform Gauss weights
     scale = (J_bar_cell / J) ** (1.0 / dim)
     F_bar = F * scale[..., None, None]
     J_bar = np.broadcast_to(J_bar_cell, (n_cells, n_qp)).copy()
+
+    check_jacobian_validity(
+        J_bar,
+        domain=domain,
+        cell_ids=cell_ids,
+        step=step,
+        t=t,
+        stage="apply_f_bar:J_bar",
+        comm=comm,
+    )
+
     return F_bar.reshape(n_cells, n_qp, dim * dim), J_bar
+
+
+
+def jaumann_step_rotation(dW: np.ndarray, Q_prev: Optional[np.ndarray] = None) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Compute incremental Jaumann rotation dR_J from spin increment dW (..., 3, 3)
+    using the midpoint Cayley transform: dR = (I - 0.5*dW)^{-1} (I + 0.5*dW),
+    and update accumulated spin frame Q_next = dR @ Q_prev if Q_prev is given.
+    """
+    eye = np.eye(3, dtype=np.float64)
+    a = eye - 0.5 * dW
+    b = eye + 0.5 * dW
+    dR = np.linalg.solve(a, b)
+    if Q_prev is None:
+        return dR, dR
+    Q_next = np.einsum("...ij,...jk->...ik", dR, Q_prev)
+    return dR, Q_next
+
+
+def corotate_strain_and_stress(
+    stress_rate: StressRateMode,
+    d_strain_spatial: np.ndarray,
+    dt: float,
+    *,
+    R_curr: Optional[np.ndarray] = None,
+    R_mid: Optional[np.ndarray] = None,
+    Q_curr: Optional[np.ndarray] = None,
+    Q_mid: Optional[np.ndarray] = None,
+    dW_dt: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Map spatial deformation rate / increment to corotated strain increment d_eps_hat
+    and return the active frame rotation matrix R_frame used for stress push-forward.
+    - 'green_naghdi': uses polar rotation R_mid / R_curr.
+    - 'jaumann': uses spin-integrated rotation Q_mid / Q_curr (or updates from dW_dt * dt).
+    """
+    mode = stress_rate.lower()
+    if mode == "green_naghdi":
+        if R_mid is None or R_curr is None:
+            raise ValueError("green_naghdi requires R_mid and R_curr.")
+        # d_eps_hat = R_mid^T @ (D * dt) @ R_mid
+        d_eps_hat = np.einsum("...ji,...jk,...kl->...il", R_mid, d_strain_spatial, R_mid)
+        return d_eps_hat, R_curr
+
+    if mode == "jaumann":
+        if Q_curr is None:
+            if dW_dt is None:
+                raise ValueError("jaumann requires Q_curr or dW_dt.")
+            eye = np.eye(3, dtype=np.float64)
+            _, Q_curr = jaumann_step_rotation(dW_dt * dt, eye)
+        frame_mid = Q_mid if Q_mid is not None else Q_curr
+        d_eps_hat = np.einsum("...ji,...jk,...kl->...il", frame_mid, d_strain_spatial, frame_mid)
+        return d_eps_hat, Q_curr
+
+    raise ValueError(f"Unsupported stress_rate='{stress_rate}'. Expected 'green_naghdi' or 'jaumann'.")
+
+
+def push_forward_stress(stress_corot: np.ndarray, R_frame: np.ndarray) -> np.ndarray:
+    """Push corotated stress back to spatial Cauchy stress: sigma = R @ sigma_hat @ R^T."""
+    return np.einsum("...ij,...jk,...lk->...il", R_frame, stress_corot, R_frame)
