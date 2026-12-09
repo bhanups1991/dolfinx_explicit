@@ -3,6 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![DOLFINx](https://img.shields.io/badge/DOLFINx-0.10.0-brightgreen.svg)](https://fenicsproject.org/)
 <!-- Add Zenodo badge after tagging v0.10.0 -->
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24997074.svg)](https://doi.org/10.5281/zenodo.24997074)
 
 **Open-source 3D finite-strain explicit solid dynamics solver and Abaqus-compatible Fortran `VUMAT` bridge for FEniCSx/DOLFINx (MPI + OpenMP).**
 
