@@ -168,6 +168,7 @@ def check_runtime_instability(
     t: float,
     ke: Optional[float],
     ie: Optional[float],
+    initial_energy: float = 0.0,
     ext_work: float = 0.0,
     drift_limit: float = 0.25,
     lambda_min: Optional[float] = None,
@@ -196,9 +197,14 @@ def check_runtime_instability(
     rel_drift = 0.0
     if ke is not None and ie is not None:
         total_e = ke + ie
-        denom = max(abs(ke + ie - ext_work), abs(ke), abs(ie), 1.0)
-        rel_drift = abs(total_e - ext_work) / denom
-        local_blowup = int(np.isfinite(rel_drift) and rel_drift > drift_limit and denom > 1.0)
+        expected_e = initial_energy + ext_work
+        if abs(expected_e) > 1e-12:
+            rel_drift = abs(total_e - expected_e) / abs(expected_e)
+            local_blowup = int(np.isfinite(rel_drift) and rel_drift > drift_limit)
+        else:
+            denom = max(abs(total_e), 1.0)
+            rel_drift = abs(total_e) / denom
+            local_blowup = int(np.isfinite(rel_drift) and rel_drift > drift_limit and denom > 1.0)
     global_blowup = int(comm.allreduce(local_blowup, op=MPI.LOR))
 
     if global_nonfinite or global_blowup:
@@ -411,6 +417,7 @@ class ExplicitDynamicsSolver:
                 t=t,
                 ke=ke_cur,
                 ie=ie_cur,
+                initial_energy=ke0,
                 ext_work=0.0,
                 lambda_min=lam_min,
                 stress_arr=self.state.get("stress"),

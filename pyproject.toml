@@ -1,14 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "dolfinx_explicit"
-version = "0.1.0"
-description = "Explicit solid dynamics solver and Fortran Abaqus VUMAT bridge for FEniCSx/DOLFINx (MPI+OpenMP)."
+version = "0.10.0"
+description = "Open-source 3D finite-strain explicit solid dynamics solver and Abaqus-compatible Fortran VUMAT bridge for FEniCSx/DOLFINx (MPI+OpenMP)."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
 authors = [
-  { name = "Bhanu Pratap Sharma" }
+  { name = "Bhanu Pratap Sharma", email = "bhanups1991@gmail.com" },
+  { name = "Abhijit Gogulapati" }
 ]
-
 keywords = [
   "fenicsx",
   "dolfinx",
@@ -19,21 +23,28 @@ keywords = [
   "openmp",
   "mpi"
 ]
-
+# FEniCSx stack (fenics-dolfinx, fenics-ufl, mpi4py, petsc4py) is expected
+# from the active Conda, Docker, or system FEniCSx environment.
 dependencies = [
   "numpy",
+]
+
+[project.optional-dependencies]
+benchmarks = [
   "pandas",
   "matplotlib",
-  "mpi4py",
-  "petsc4py",
-  "ufl",
-  "dolfinx==0.10.0"
+]
+dev = [
+  "pytest",
 ]
 
 [project.urls]
 Repository = "https://github.com/bhanups1991/dolfinx_explicit"
-"Academic Profile" = "https://sites.google.com/view/bpsharmaiitb"
+"Author Website (Google Sites)" = "https://sites.google.com/view/bpsharmaiitb"
+"Author Website (GitHub Pages)" = "https://bhanups1991.github.io/"
 
+[tool.setuptools.packages.find]
+where = ["src"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

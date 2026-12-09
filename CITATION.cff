@@ -1,0 +1,27 @@
+cff-version: 1.2.0
+message: "If you use dolfinx_explicit in your research, please cite this software and the accompanying manuscript."
+type: software
+title: "dolfinx_explicit: An Open-Source 3D Explicit Finite-Strain Solver in DOLFINx with an Abaqus-Compatible VUMAT Bridge"
+version: "0.10.0"
+date-released: "2026-12-09"
+license: MIT
+repository-code: "https://github.com/bhanups1991/dolfinx_explicit"
+url: "https://sites.google.com/view/bpsharmaiitb"
+authors:
+  - family-names: "Sharma"
+    given-names: "Bhanu Pratap"
+    email: "bhanups1991@gmail.com"
+    affiliation: "Nantes Université, École Centrale Nantes, CNRS, GEM, UMR 6183, F-44000 Nantes, France"
+    website: "https://bhanups1991.github.io/"
+  - family-names: "Gogulapati"
+    given-names: "Abhijit"
+    affiliation: "Department of Aerospace Engineering, Indian Institute of Technology Bombay, India"
+keywords:
+  - explicit finite element method
+  - finite-strain plasticity
+  - DOLFINx
+  - FEniCSx
+  - Abaqus VUMAT
+  - OpenMP
+  - MPI
+  - dynamic impact

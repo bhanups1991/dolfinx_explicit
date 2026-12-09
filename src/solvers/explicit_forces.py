@@ -46,119 +46,108 @@ def _tri_area_2d(p0: np.ndarray, p1: np.ndarray, p2: np.ndarray) -> float:
 def compute_characteristic_lengths(domain: dfx.mesh.Mesh) -> Tuple[np.ndarray, float]:
     """
     Compute geometry-safe reference characteristic element lengths L_e (shape: (n_local_cells,))
-    and max aspect ratio across local cells on the reference configuration:
-- 3D Hex8: V_e / max_face_area A_f  (exact thickness on rectangular boxes)
-- 2D Quad4: A_e / max_edge_len l_g
-- 3D Tet4: min(3*V_e / max_face_area A_f, 6*V_e / sum_face_area A_f)
-- 2D Tri3: min(2*A_e / max_edge_len l_g, 4*A_e / sum_edge_len l_g)
+    and max aspect ratio across local cells on the reference configuration using
+    DOLFINx/Basix geometry DOF ordering (MPI-invariant, no topology-index lookup):
+    - 3D Hex8: V_e / max_face_area A_f  (exact thickness on rectangular boxes)
+    - 2D Quad4: A_e / max_edge_len l_g
+    - 3D Tet4: min(3*V_e / max_face_area A_f, 6*V_e / sum_face_area A_f)
+    - 2D Tri3: min(2*A_e / max_edge_len l_g, 4*A_e / sum_edge_len l_g)
     """
     tdim = domain.topology.dim
-    fdim = tdim - 1
-
-    # Ensure topological cell-to-facet and facet-to-vertex connectivities exist before querying links
-    domain.topology.create_connectivity(tdim, fdim)
-    domain.topology.create_connectivity(fdim, 0)
-
+    gdim = domain.geometry.dim
     imap = domain.topology.index_map(tdim)
     n_cells = imap.size_local
 
-    # Handle empty partitions gracefully (e.g., when rank count exceeds cell count)
     if n_cells == 0:
-        return np.empty(0, dtype=np.float64), 1.0
+        global_max_ar = float(domain.comm.allreduce(1.0, op=MPI.MAX))
+        return np.empty(0, dtype=np.float64), global_max_ar
 
-    cell_indices = np.arange(n_cells, dtype=np.int32)
     cell_name = domain.ufl_cell().cellname()
-
-    # Mesh coordinates, geometry DOF map, and topological cell-facet-vertex connectivities
     x = domain.geometry.x
     dofmap = domain.geometry.dofmap
-    c_to_f = domain.topology.connectivity(tdim, fdim)
-    f_to_v = domain.topology.connectivity(fdim, 0)
+
+    # Basix/DOLFINx tensor-product local vertex orderings:
+    # Hex8:  0:(0,0,0) 1:(1,0,0) 2:(0,1,0) 3:(1,1,0) 4:(0,0,1) 5:(1,0,1) 6:(0,1,1) 7:(1,1,1)
+    # Quad4: 0:(0,0)   1:(1,0)   2:(0,1)   3:(1,1)   (cyclic perimeter: 0 -> 1 -> 3 -> 2)
+    hex_tets = (
+        (0, 1, 2, 4),
+        (1, 3, 2, 7),
+        (1, 4, 5, 7),
+        (2, 4, 7, 6),
+        (1, 2, 4, 7),
+    )
+    hex_faces = (
+        (0, 1, 3, 2),
+        (4, 5, 7, 6),
+        (0, 1, 5, 4),
+        (2, 3, 7, 6),
+        (0, 2, 6, 4),
+        (1, 3, 7, 5),
+    )
+    tet_faces = ((0, 1, 2), (0, 1, 3), (0, 2, 3), (1, 2, 3))
+    quad_edges = ((0, 1), (1, 3), (3, 2), (2, 0))
+    tri_edges = ((0, 1), (1, 2), (2, 0))
+
+    def _quad_area_3d(p0: np.ndarray, p1: np.ndarray, p2: np.ndarray, p3: np.ndarray) -> float:
+        """Area of a 3D quad face given in cyclic vertex order (p0 -> p1 -> p2 -> p3)."""
+        a1 = 0.5 * np.linalg.norm(np.cross(p1 - p0, p2 - p0))
+        a2 = 0.5 * np.linalg.norm(np.cross(p2 - p0, p3 - p0))
+        return float(a1 + a2)
 
     L_e = np.zeros(n_cells, dtype=np.float64)
     ar_est = np.ones(n_cells, dtype=np.float64)
 
-    def _facet_area(facet_idx: int) -> float:
-        """Return facet area in 3D (quad split into 2 tris, or single tri) or edge length in 2D."""
-        f_verts = f_to_v.links(int(facet_idx))
-        pts = x[f_verts, : domain.geometry.dim]
-        if domain.geometry.dim == 3:
-            if len(pts) == 4:
-                # Split quad face into two triangles: (0,1,2) and (0,2,3)
-                a1 = 0.5 * np.linalg.norm(np.cross(pts[1] - pts[0], pts[2] - pts[0]))
-                a2 = 0.5 * np.linalg.norm(np.cross(pts[2] - pts[0], pts[3] - pts[0]))
-                return float(a1 + a2)
-            if len(pts) == 3:
-                # Single triangular facet area in 3D via vector cross product norm
-                return float(0.5 * np.linalg.norm(np.cross(pts[1] - pts[0], pts[2] - pts[0])))
-        elif domain.geometry.dim == 2 and len(pts) == 2:
-            # 2D boundary facet is an edge segment
-            return float(np.linalg.norm(pts[1] - pts[0]))
-        return 0.0
+    for c in range(n_cells):
+        gdofs = np.asarray(dofmap[c], dtype=np.int32).ravel()
+        pts = x[gdofs, :gdim]
 
-    def _cell_volume(cell_idx: int) -> float:
-        """Return cell volume (in 3D) or area (in 2D), clamped away from zero for numerical safety."""
-        gdofs = np.asarray(dofmap[int(cell_idx)], dtype=np.int32).ravel()
-        pts = x[gdofs, : domain.geometry.dim]
-        if domain.geometry.dim == 3:
-            if cell_name == "hexahedron" and len(pts) == 8:
-                # Partition hexahedron into 5 non-overlapping tetrahedra from corner coordinates
-                tets = (
-                    (0, 1, 3, 4),
-                    (1, 2, 3, 6),
-                    (1, 4, 5, 6),
-                    (3, 4, 6, 7),
-                    (1, 3, 4, 6),
-                )
-                v = 0.0
-                for a, b, c_idx, d in tets:
-                    v += abs(np.dot(pts[a] - pts[d], np.cross(pts[b] - pts[d], pts[c_idx] - pts[d]))) / 6.0
-                return float(max(v, 1e-30))
-            if cell_name == "tetrahedron" and len(pts) == 4:
-                return float(abs(np.dot(pts[1] - pts[0], np.cross(pts[2] - pts[0], pts[3] - pts[0]))) / 6.0)
-        elif domain.geometry.dim == 2:
-            if cell_name == "quadrilateral" and len(pts) == 4:
-                a1 = _tri_area_2d(pts[0], pts[1], pts[2])
-                a2 = _tri_area_2d(pts[0], pts[2], pts[3])
-                return float(a1 + a2)
-            if cell_name == "triangle" and len(pts) == 3:
-                return _tri_area_2d(pts[0], pts[1], pts[2])
-        return 1e-30
+        if tdim == 3 and cell_name == "hexahedron" and len(pts) == 8:
+            meas = sum(
+                abs(np.dot(pts[a] - pts[d], np.cross(pts[b] - pts[d], pts[c_i] - pts[d]))) / 6.0
+                for a, b, c_i, d in hex_tets
+            )
+            meas = max(float(meas), 1e-30)
+            f_areas = np.array(
+                [_quad_area_3d(pts[a], pts[b], pts[c_i], pts[d]) for a, b, c_i, d in hex_faces],
+                dtype=np.float64,
+            )
+            f_max = max(float(np.max(f_areas)), 1e-30)
+            L_e[c] = meas / f_max
 
-    # Compute L_e and aspect ratio estimate for each locally owned cell
-    for idx_i, c in enumerate(cell_indices):
-        meas = _cell_volume(int(c))
-        f_areas = np.array([_facet_area(f) for f in c_to_f.links(int(c))], dtype=np.float64)
-        f_max = max(float(np.max(f_areas)) if f_areas.size > 0 else 1.0, 1e-30)
-        f_sum = max(float(np.sum(f_areas)) if f_areas.size > 0 else 1.0, 1e-30)
+        elif tdim == 3 and cell_name == "tetrahedron" and len(pts) == 4:
+            meas = max(
+                float(abs(np.dot(pts[1] - pts[0], np.cross(pts[2] - pts[0], pts[3] - pts[0]))) / 6.0),
+                1e-30,
+            )
+            f_areas = np.array(
+                [0.5 * np.linalg.norm(np.cross(pts[b] - pts[a], pts[c_i] - pts[a])) for a, b, c_i in tet_faces],
+                dtype=np.float64,
+            )
+            f_max = max(float(np.max(f_areas)), 1e-30)
+            f_sum = max(float(np.sum(f_areas)), 1e-30)
+            L_e[c] = min(3.0 * meas / f_max, 6.0 * meas / f_sum)
 
-        if tdim == 3 and cell_name == "hexahedron":
-            # Through-thickness measure for stretched hex elements
-            L_e[idx_i] = meas / f_max
-        elif tdim == 3 and cell_name == "tetrahedron":
-            # Minimum of shortest altitude and inscribed-sphere diameter proxy
-            h_min = 3.0 * meas / f_max
-            d_in = 6.0 * meas / f_sum
-            L_e[idx_i] = min(h_min, d_in)
-        elif tdim == 2 and cell_name == "quadrilateral":
-            # Area divided by longest edge
-            L_e[idx_i] = meas / f_max
-        elif tdim == 2 and cell_name == "triangle":
-            # Minimum of shortest altitude and incircle diameter proxy
-            h_min = 2.0 * meas / f_max
-            d_in = 4.0 * meas / f_sum
-            L_e[idx_i] = min(h_min, d_in)
+        elif tdim == 2 and cell_name == "quadrilateral" and len(pts) == 4:
+            meas = max(
+                float(_tri_area_2d(pts[0], pts[1], pts[3]) + _tri_area_2d(pts[0], pts[3], pts[2])),
+                1e-30,
+            )
+            e_lens = np.array([np.linalg.norm(pts[b] - pts[a]) for a, b in quad_edges], dtype=np.float64)
+            L_e[c] = meas / max(float(np.max(e_lens)), 1e-30)
+
+        elif tdim == 2 and cell_name == "triangle" and len(pts) == 3:
+            meas = max(float(_tri_area_2d(pts[0], pts[1], pts[2])), 1e-30)
+            e_lens = np.array([np.linalg.norm(pts[b] - pts[a]) for a, b in tri_edges], dtype=np.float64)
+            e_max = max(float(np.max(e_lens)), 1e-30)
+            e_sum = max(float(np.sum(e_lens)), 1e-30)
+            L_e[c] = min(2.0 * meas / e_max, 4.0 * meas / e_sum)
+
         else:
-            # Generic dimension-scaled fallback for other cell topologies
-            L_e[idx_i] = meas ** (1.0 / max(tdim, 1))
+            L_e[c] = max(float(np.max(np.ptp(pts, axis=0))), 1e-30)
 
-        # Ratio of maximum bounding-box span to L_e as a conservative aspect-ratio indicator
-        gdofs = dofmap[int(c)]
-        pts = x[gdofs, : domain.geometry.dim]
-        span = float(np.max(np.ptp(pts, axis=0))) if pts.shape[0] > 0 else L_e[idx_i]
-        ar_est[idx_i] = max(span / max(L_e[idx_i], 1e-30), 1.0)
+        span = float(np.max(np.ptp(pts, axis=0))) if pts.shape[0] > 0 else L_e[c]
+        ar_est[c] = max(span / max(L_e[c], 1e-30), 1.0)
 
-    # Reduce maximum aspect ratio across all MPI ranks so all ranks share the same diagnostic
     local_max_ar = float(np.max(ar_est)) if ar_est.size > 0 else 1.0
     global_max_ar = float(domain.comm.allreduce(local_max_ar, op=MPI.MAX))
     return L_e, global_max_ar

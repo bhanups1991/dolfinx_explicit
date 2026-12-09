@@ -682,7 +682,7 @@ class ExplicitSimulation:
             stats = pstats.Stats(self.profiler).sort_stats("cumtime")
             stats.print_stats(20)    
         
-    def compute_kinetic_energy(self):
+    def compute_kinetic_energy(self):           # OLD. delete this. not used.
         """
         K = 1/2 * sum_i m_i * v_i^2
         """

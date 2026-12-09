@@ -1,155 +1,115 @@
 # dolfinx_explicit
 
-**Explicit solid dynamics solver and Fortran Abaqus `VUMAT` bridge for FEniCSx/DOLFINx (MPI+OpenMP).**
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![DOLFINx](https://img.shields.io/badge/DOLFINx-0.10.0-brightgreen.svg)](https://fenicsproject.org/)
+<!-- Add Zenodo badge after tagging v0.10.0 -->
 
-`dolfinx_explicit` is a standalone downstream extension for [FEniCSx/DOLFINx](https://fenicsproject.org/) designed for large-deformation explicit solid dynamics. It provides a lightweight, zero-C++-glue interface (`iso_c_binding` + Python `ctypes`) that allows legacy or custom vectorized Fortran Abaqus `VUMAT` constitutive subroutines to run natively inside an MPI-parallel DOLFINx explicit central-difference loop.
+**Open-source 3D finite-strain explicit solid dynamics solver and Abaqus-compatible Fortran `VUMAT` bridge for FEniCSx/DOLFINx (MPI + OpenMP).**
 
----
-
-## Key Features
-
-- **Direct Abaqus `VUMAT` Interoperability:** Plug in standard Fortran `VUMAT` routines via pure Fortran `iso_c_binding` and Python `ctypes`—no C++ wrapper authoring or DSL rewrites required.
-- **Hybrid MPI + OpenMP Parallelism:** Combines DOLFINx MPI mesh partitioning with OpenMP threading over vectorized quadrature-point blocks (`NBLOCK`).
-- **Finite-Strain & Small-Strain Kinematics:** Supports both Total Lagrangian finite-strain (`finite_strain=True`, `NLGEOM=ON`) and infinitesimal-strain (`finite_strain=False`, `NLGEOM=OFF`) modes for 1-to-1 verification against Abaqus/Explicit.
-- **Performance-Oriented DOLFINx Assembly:** Uses cached UFL/PETSc forms, `Quadrature` function spaces, ghost-safe `localForm()` updates, time-invariant lumped mass matrices, dynamic CFL time stepping, and discrete energy-balance monitoring.
-- **Flagship Constitutive Model:** Includes a pressure- and rate-dependent Deshpande–Fleck / Perić viscoplastic crushable foam `VUMAT` alongside standard plasticity benchmarks.
+`dolfinx_explicit` couples a Total Lagrangian central-difference leapfrog solver in [FEniCSx/DOLFINx](https://fenicsproject.org/) and PETSc directly to unmodified, ABI-compliant Fortran Abaqus `VUMAT` subroutines via Fortran 2003 `iso_c_binding` and Python `ctypes`—requiring no C++ wrapper code or constitutive rewrites.
 
 ---
 
-## Formulation Overview
+## Key Capabilities
 
-To preserve a strictly time-invariant lumped mass matrix $\mathbf{M}$ under large deformations, the explicit central-difference loop is formulated in the **Total Lagrangian (TL)** description on the reference configuration $\Omega_0$:
-
-1. **Deformation Gradient:** Evaluate $\mathbf{F}_{n+1} = \mathbf{I} + \nabla_0 \mathbf{u}_{n+1}$ at quadrature points.
-2. **Polar Decomposition:** Factor $\mathbf{F}_{n+1} = \mathbf{R}_{n+1}\mathbf{U}_{n+1}$ to populate `DEFGRAD*` and `STRETCH*`.
-3. **Co-Rotational Strain Increment:** Pull back the midpoint rate-of-deformation increment into the Green–Naghdi co-rotational frame: $\Delta\hat{\boldsymbol{\varepsilon}} = \mathbf{R}_{n+1/2}^T \Delta\mathbf{d}\,\mathbf{R}_{n+1/2}$.
-4. **`VUMAT` Stress Update:** Pass co-rotational `STRAININC`, `STRESSOLD`, and internal state variables to the compiled Fortran `VUMAT` to obtain $\hat{\boldsymbol{\sigma}}_{n+1}$ and `STATENEW`.
-5. **Internal Force Assembly:** Push forward to spatial Cauchy stress $\boldsymbol{\sigma}_{n+1} = \mathbf{R}_{n+1}\hat{\boldsymbol{\sigma}}_{n+1}\mathbf{R}_{n+1}^T$, compute First Piola–Kirchhoff stress $\mathbf{P}_{n+1} = J_{n+1}\boldsymbol{\sigma}_{n+1}\mathbf{F}_{n+1}^{-T}$, and assemble on $\Omega_0$:
-   $$\mathbf{f}_{\text{int}} = \int_{\Omega_0} \mathbf{P}_{n+1} : \nabla_0 \mathbf{v}\, d\Omega_0$$
-
----
-
-## Repository Architecture
-
-| File / Component | Responsibility |
-| :--- | :--- |
-| `scripts/explicit.py` | Top-level entry point configuring geometry, material properties, loading pulse, and simulation execution. |
-| `src/solvers/simulation_explicit.py` | MPI-parallel central-difference leapfrog driver, dynamic CFL step control, and discrete energy-balance monitor. |
-| `src/solvers/explicit_forces.py` | Cached UFL/PETSc forms, `Quadrature` spaces, ghost-safe `localForm()` force assembly, lumped mass, and vectorized energy integration. |
-| `src/solvers/kinematics.py` | Deformation gradient $\mathbf{F}$, vectorized polar decomposition ($\mathbf{F}=\mathbf{R}\mathbf{U}$), co-rotational $\Delta\hat{\boldsymbol{\varepsilon}}$, and PK1 stress conversion. |
-| `src/materials/vumat_wrapper.py` | Python `ctypes` bridge managing Fortran-contiguous buffers and Abaqus `VUMAT` array conventions. |
-| `src/materials/vumat_pywrap.f90` | Fortran `iso_c_binding` ABI layer exposing standard `VUMAT` subroutines to C/Python. |
-| `src/materials/vumat_profiled_latest.f` | Fortran Abaqus `VUMAT` constitutive kernel (Deshpande–Fleck / Perić viscoplastic foam). |
-| `benchmarks/abaqus_benchmark.py` | Verification and Abaqus/Explicit comparison harness. |
-
-### Project Structure
-
-```text
-dolfinx_explicit/
-├── LICENSE
-├── pyproject.toml
-├── README.md
-├── benchmarks/
-│   └── abaqus_benchmark.py
-├── scripts/
-│   └── explicit.py
-├── src/
-│   ├── __init__.py
-│   ├── materials/
-│   │   ├── __init__.py
-│   │   ├── base.py
-│   │   ├── compile_vumat.sh
-│   │   ├── vumat_material.py
-│   │   ├── vumat_profiled_latest.f
-│   │   ├── vumat_pywrap.f90
-│   │   └── vumat_wrapper.py
-│   ├── preprocessing/
-│   │   ├── __init__.py
-│   │   ├── boundary_conditions.py
-│   │   ├── config.py
-│   │   ├── constants.py
-│   │   ├── fem_fields.py
-│   │   ├── mesh.py
-│   │   ├── pulses.py
-│   │   └── save_metadata.py
-│   └── solvers/
-│       ├── __init__.py
-│       ├── explicit_forces.py
-│       ├── kinematics.py
-│       └── simulation_explicit.py
-└── tests/
-    ├── test_configs.py
-    ├── test_finite_strain_single_element.py
-    ├── test_kinematics.py
-    ├── test_pulses.py
-    ├── test_small_strain_single_element.py
-    └── test_vumat_pure_shear.py
-
-```
+- **Objective 2D/3D Finite-Strain Kinematics:** Total Lagrangian central-difference leapfrog (`NLGEOM=ON/OFF`) on `Quad4`, `Hex8`, and `Tet4` meshes with vectorized polar decomposition ($\mathbf{F} = \mathbf{R}\mathbf{U}$), Green–Naghdi co-rotational updates (plus optional Jaumann frame), and PK1 stress pull-back ($\mathbf{P} = J\boldsymbol{\sigma}\mathbf{F}^{-T}$).
+- **Shock & Locking Stabilization:** Cell-wise $\bar{\mathbf{F}}$ volumetric projection for incompressible plasticity/hyperelasticity, Abaqus-style linear–quadratic bulk viscosity, row-sum lumped mass, and MPI-synchronized stretch-adaptive CFL stepping via $\lambda_{\min}(t)$.
+- **Model-Agnostic Persistent-Buffer `VUMAT` Bridge:** Pre-allocated, Fortran-contiguous workspaces (`_VUMATWorkspace`) eliminate per-step heap allocations and execute standard double-precision Abaqus `VUMAT` routines directly from Python.
+- **Hybrid MPI + OpenMP Execution:** Native DOLFINx MPI domain decomposition paired with bridge-level OpenMP `NBLOCK` sub-block chunking (`CHUNK=128`, `SCHEDULE(GUIDED)`) in `vumat_pywrap.f90`—parallelizing any thread-safe `VUMAT` without source-level OpenMP directives.
+- **Bundled Constitutive Kernels:** Adiabatic Johnson–Cook $J_2$ viscoplasticity (`vumat_jc.f`), compressible Neo-Hookean hyperelasticity (`vumat_nh.f`), and rate-dependent Deshpande–Fleck / Perić crushable foam (`vumat_df.f`).
+- **Automated Verification:** 36-test `pytest` suite auditing 2D/3D frame indifference, analytical PK1 tractions, constitutive robustness, discrete energy conservation, bit-for-bit OpenMP chunking invariance, guardrails, and machine-precision MPI-vs.-serial invariance ($\le 10^{-12}$).
 
 ---
 
 ## Quick Start
 
-> **Note:** This repository is under active development ahead of an accompanying preprint.
+Requires an active FEniCSx/DOLFINx (`0.10.0`) environment (`dolfinx`, `ufl`, `mpi4py`, `petsc4py`, `numpy`) and `gfortran` with OpenMP support.
 
-### 1. Compile the Fortran `VUMAT` Shared Library
+### 1. Install Editable Package
 
 ```bash
-bash src/materials/compile_vumat.sh
+git clone [https://github.com/bhanups1991/dolfinx_explicit.git](https://github.com/bhanups1991/dolfinx_explicit.git)
+cd dolfinx_explicit
+pip install -e . --no-build-isolation
+
 ```
 
-or compile directly from `src/materials/`
+### 2. Compile a Fortran `VUMAT` Shared Library
+
+Compile any ABI-compliant `VUMAT` against `src/materials/vumat_pywrap.f90` using double-precision flags matching Abaqus/Explicit (`double=both`):
 
 ```bash
-gfortran -O3 -fopenmp -fPIC -shared vumat_pywrap.f90 vumat_profiled_latest.f -o libvumat.so
+gfortran -O3 -fopenmp -fPIC -shared -ffixed-line-length-none -fdefault-real-8 -fdefault-double-8 \
+  src/materials/vumat_pywrap.f90 src/materials/vumat_jc.f -o src/materials/libvumat_jc.so
+
 ```
 
-### 2. Run the Verification Suite
+*(Substitute `vumat_nh.f` or `vumat_df.f` to build `libvumat_nh.so` or `libvumat_df.so`.)*
+
+### 3. Run the 3D Minimum Working Example (MPI)
 
 ```bash
-pytest
+OMP_NUM_THREADS=1 mpirun -n 4 python mwe.py
+
 ```
 
-### 3. Run an Explicit Simulation (MPI)
+Expected output (`40 us` adiabatic OFHC copper bar impact, $\bar{\mathbf{F}}$ + bulk viscosity):
+
+```text
+t=40.0 us | KE=249.35 J | IE=221.88 J | PD=221.45 J | err=1.58e-02
+
+```
+
+### 4. Run the Verification Suite
 
 ```bash
-OMP_NUM_THREADS=2 mpirun -n 4 python3 scripts/explicit.py
+pytest -v
+
 ```
 
 ---
 
-## Development Roadmap
+## Architecture
 
-* [x] MPI-parallel explicit central-difference solver with cached DOLFINx/PETSc forms
-* [x] Initial Fortran `iso_c_binding` + Python `ctypes` `VUMAT` bridge
-* [x] Total Lagrangian finite-strain kinematics (`NLGEOM=ON`), dynamic CFL control, and single-element objectivity/loading tests
-* [x] Model-agnostic `VUMAT` adapter, zero-copy buffer optimization, and `!$OMP PARALLEL DO` threading over `NBLOCK`
-* [ ] Multi-model validation ($J_2$ plasticity + Deshpande–Fleck foam) and HPC MPI/OpenMP scaling benchmarks
-* [ ] Large-deformation structural verification against Abaqus/Explicit (`NLGEOM=ON` / `NLGEOM=OFF`)
-
----
-
-## References
-
-* Belytschko, T., Liu, W. K., Moran, B., & Elkhodary, K. (2014). *Nonlinear Finite Elements for Continua and Structures* (2nd ed.). Wiley.
-* Deshpande, V. S., & Fleck, N. A. (2000). Isotropic constitutive models for metallic foams. *JMPS*, 48(6–7), 1253–1283.
-* Holzapfel, G. A. (2000). *Nonlinear Solid Mechanics: A Continuum Approach for Engineering*. Wiley.
-* Hughes, T. J. R., & Winget, J. (1980). Finite rotation effects in numerical integration of rate constitutive equations arising in large-deformation analysis. *IJNME*, 15(12), 1862–1867.
-* Latyshev, A., Bleyer, J., Maurini, C., & Hale, J. S. (2025). Expressing general constitutive models in FEniCSx using external operators and algorithmic automatic differentiation. *JTCAM*.
-* Perić, D. (1993). On a class of constitutive equations in viscoplasticity: Formulation and computational issues. *IJNME*, 36(8), 1365–1393.
-* Rosenbusch, S. M., Diercks, P., Kindrachuk, V., & Unger, J. F. (2025). Integrating custom constitutive models into FEniCSx: A versatile approach and case studies. *Advances in Engineering Software*, 206, 103922.
+| Module | Role |
+| --- | --- |
+| `mwe.py` | Self-contained 3D finite-strain OFHC copper impact MWE (`ExplicitDynamicsSolver` + `libvumat_jc.so`). |
+| `src/solvers/explicit_driver.py` | High-level 2D/3D MPI-parallel driver (`ExplicitDynamicsSolver`) with pre-flight checks and adaptive CFL control. |
+| `src/solvers/explicit_forces.py` | Cached UFL/PETSc internal-force assembly (`ExplicitForceAssembler`), lumped mass, $\bar{\mathbf{F}}$, bulk viscosity, and energy balance. |
+| `src/solvers/kinematics.py` | Vectorized deformation gradient, polar decomposition, Green–Naghdi/Jaumann increments, PK1 pull-back, and $\lambda_{\min}$. |
+| `src/materials/vumat_pywrap.f90` | Fortran 2003 `iso_c_binding` ABI layer and OpenMP `NBLOCK` sub-block chunking (`CHUNK=128`). |
+| `src/materials/vumat_wrapper.py` | Python `ctypes` interface and cached Fortran-contiguous `_VUMATWorkspace` manager. |
+| `src/materials/vumat_material.py` | Model-agnostic `VUMATMaterialModel` adapter and typed factories for bundled constitutive laws. |
+| `src/materials/vumat_{jc,nh,df}.f` | Standalone Abaqus-compatible Fortran `VUMAT` subroutines (Johnson–Cook, Neo-Hookean, Deshpande–Fleck/Perić). |
+| `benchmarks/` | 3D Taylor anvil, twisting column, clamped beam, and Abaqus/Explicit cluster scaling scripts (`slurm_bench_unified.sbatch`). |
 
 ---
 
-## Author
+## Included Benchmarks
 
-**Bhanu Pratap Sharma, PhD**
-- Academic Profile: [sites.google.com/view/bpsharmaiitb](https://sites.google.com/view/bpsharmaiitb)
-- Research Website: [bhanups1991.github.io](https://bhanups1991.github.io/)
+Reproducible 3D scripts under `benchmarks/` validate the solver across distinct constitutive regimes and parallel workloads:
+
+- **3D Taylor Anvil Impact (`vumat_jc.f`):** Adiabatic OFHC copper impact with $\bar{\mathbf{F}}$ locking mitigation, bulk viscosity, and `Abaqus/Explicit` comparison/MPI scaling scripts.
+- **3D Hyperelastic Twisting Column (`vumat_nh.f`):** Large-rotation torsion and elastic recovery in the near-incompressible limit ($\nu = 0.495$).
+- **3D Impulsively Loaded Clamped Beam (`vumat_jc.f`):** Finite-deflection elastoplastic bending and membrane stretching in Al 6061-T6.
+- **Standalone `VUMAT` Bridge Microbenchmarks:** Hybrid MPI + OpenMP scaling sweeps across per-rank quadrature workloads.
+
+Quantitative validation against experimental/analytical references and parallel scaling results are reported in the accompanying preprint.
+
 
 ---
 
-## License
+## Citation
 
-MIT License. See `LICENSE` for details.
+If you use `dolfinx_explicit` in your work, please cite this repository (see [`CITATION.cff`](CITATION.cff)) and the accompanying manuscript:
+
+> B. P. Sharma and A. Gogulapati, *"dolfinx_explicit: An Open-Source 3D Explicit Finite-Strain Solver in DOLFINx with an Abaqus-Compatible VUMAT Bridge,"* Preprint, 2026.
+
+---
+
+## Authors & License
+
+* **Bhanu Pratap Sharma** (Nantes Université, École Centrale Nantes, CNRS, GeM, UMR 6183) — [Google Sites](https://sites.google.com/view/bpsharmaiitb) · [GitHub Pages](https://bhanups1991.github.io/)
+* **Abhijit Gogulapati** (Department of Aerospace Engineering, IIT Bombay)
+
+Released under the **MIT License**. See [`LICENSE`](https://www.google.com/search?q=LICENSE) for details.

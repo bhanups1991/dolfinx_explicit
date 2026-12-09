@@ -48,4 +48,3 @@ nm -D libvumat_nh.so | grep vumat_pywrap
 echo 'vumat_nh compiled'
 
 cd ../..
-

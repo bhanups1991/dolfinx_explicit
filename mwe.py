@@ -9,7 +9,7 @@ from solvers.explicit_driver import ExplicitDynamicsSolver
 
 comm = MPI.COMM_WORLD
 domain = mesh.create_box(
-    comm, [[0.0, 0.0, 0.0], [1e-2, 1e-2, 5e-2]], [2, 2, 10],
+    comm, [[0.0, 0.0, 0.0], [1e-2, 1e-2, 5e-2]], [4, 4, 10],
     cell_type=mesh.CellType.hexahedron,
 )
 
@@ -20,7 +20,7 @@ model = VUMATMaterialModel(
     lib_path="src/materials/libvumat_jc.so",
     props=[124e9, 0.34, 90e6, 292e6, 0.31, 0.025,
            1.09, 293.0, 1356.0, 383.0, 0.9],
-    nstatev=4,
+    nstatev=3,
     ndim=3,
 )
 

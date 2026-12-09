@@ -20,6 +20,13 @@ Workflow & Physics:
      frictionless anvil (z = 0) using stretch-adaptive central differences, writing
      time histories to CSV and benchmarking (L_f, R_f) against Johnson & Holmquist
      (1988) experimental data (L_f = 16.20 mm, D_f = 13.50 mm, R_f = 6.75 mm).
+    
+RUN:
+    PYTHONPATH=src OMP_NUM_THREADS=2 mpirun -n 4 python -u taylor_anvil_3d.py
+    (use "-u" or PYTHONUNBUFFERED=1 to flush stdout promptly under MPI)
+    (avoid thread oversubscription especially on laptops, check hardware max (OMP_NUM_THREADS * ranks) before running)
+    
+    
 """
 
 from pathlib import Path

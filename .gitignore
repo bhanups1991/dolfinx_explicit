@@ -11,7 +11,6 @@ __pycache__/
 *.a
 
 # Solver & profiler outputs
-output/
 *.xdmf
 *.h5
 *.vtu
@@ -21,17 +20,12 @@ output/
 *.prof
 *.pstats
 
-# Local notes & manuscript drafts
-paper/
-release_note.md
-
 # Editor
 .vscode/
 
-# Editor
-.vscode/
 
-# Parent-repo postprocessing & scripts (excluded for now)
+
+# parent-project scripts
 src/postprocessing/*
 !src/postprocessing/__init__.py
 !src/postprocessing/io.py
@@ -39,7 +33,12 @@ src/postprocessing/*
 scripts/*
 !scripts/explicit.py
 
+output/
+
+# notes & manuscript
+paper/
+release_note.md
 TODO.md
 
-# Local toy problems & outreach benchmarks
+# toys and pathologies
 toys/
