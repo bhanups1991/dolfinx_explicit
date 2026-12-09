@@ -28,7 +28,7 @@ Requires an active FEniCSx/DOLFINx (`0.10.0`) environment (`dolfinx`, `ufl`, `mp
 ### 1. Install Editable Package
 
 ```bash
-git clone [https://github.com/bhanups1991/dolfinx_explicit.git](https://github.com/bhanups1991/dolfinx_explicit.git)
+git clone https://github.com/bhanups1991/dolfinx_explicit.git
 cd dolfinx_explicit
 pip install -e . --no-build-isolation
 
