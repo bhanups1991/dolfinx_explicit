@@ -78,32 +78,66 @@ def validate_vumat_configuration(
         )
 
 
+# Post-v0.10.0: prints offending QP index/state only when NaN/Inf triggers abort.
 def check_vumat_outputs_finite(
     stress_new: Optional[np.ndarray],
     state_new: Optional[np.ndarray] = None,
     *,
     step: int = -1,
     t: float = 0.0,
+    dt: Optional[float] = None,
+    strain_inc: Optional[np.ndarray] = None,
+    stress_old: Optional[np.ndarray] = None,
+    state_old: Optional[np.ndarray] = None,
+    density: Optional[np.ndarray] = None,
 ) -> None:
     """
     Verify that updated stress and state-variable arrays returned by VUMAT are finite.
-    Intended to be called on diagnostic strides or when a downstream check flags an issue
-    so normal hot-loop overhead remains negligible.
+    When non-finite entries appear, prints exact indices and local inputs for debugging.
     """
-    bad_stress = (
-        stress_new is not None
-        and np.asarray(stress_new).size > 0
-        and not np.all(np.isfinite(stress_new))
-    )
-    bad_state = (
-        state_new is not None
-        and np.asarray(state_new).size > 0
-        and not np.all(np.isfinite(state_new))
-    )
+    s_arr = np.asarray(stress_new) if stress_new is not None else None
+    st_arr = np.asarray(state_new) if state_new is not None else None
+
+    bad_stress = s_arr is not None and s_arr.size > 0 and not bool(np.all(np.isfinite(s_arr)))
+    bad_state = st_arr is not None and st_arr.size > 0 and not bool(np.all(np.isfinite(st_arr)))
+
     if bad_stress or bad_state:
-        target = "stressNew" if bad_stress else "stateNew"
+        
+        # Post-v0.10.0 diagnostic (added while debugging a PROPS mismatch in mwe.py
+        # under mpirun): runs only on failure (zero hot-loop overhead) and prints
+        # the first non-finite (QP, component) index and local state before aborting.
+        # Helps catch rank-local MPI NaNs missed in serial runs, such as:
+        # (1) rank-dependent NBLOCK/stack layouts exposing unwritten SDVs from
+        #     PROPS/NSTATEV mismatches (as observed in mwe.py), and
+        # (2) IEEE-754 floating-point non-associativity in parallel reductions.
+                    
+        target_name = "stressNew" if bad_stress else "stateNew"
+        bad_arr = s_arr if bad_stress else st_arr
+        bad_mask = ~np.isfinite(bad_arr)
+        idx_tuple = np.unravel_index(int(np.flatnonzero(bad_mask)[0]), bad_arr.shape)
+        row_k = idx_tuple[0]
+
+        print(
+            f"[DIAG][vumat_material] Non-finite {target_name} at index={idx_tuple}, "
+            f"step={step}, t={t:.6e}, dt={dt}",
+            flush=True,
+        )
+        print(f"  {target_name}[{row_k}] = {bad_arr[row_k]}", flush=True)
+        if s_arr is not None and s_arr.shape[0] > row_k:
+            print(f"  stressNew[{row_k}] = {s_arr[row_k]}", flush=True)
+        if st_arr is not None and st_arr.shape[0] > row_k:
+            print(f"  stateNew[{row_k}]  = {st_arr[row_k]}", flush=True)
+        if strain_inc is not None and np.asarray(strain_inc).shape[0] > row_k:
+            print(f"  straininc[{row_k}] = {np.asarray(strain_inc)[row_k]}", flush=True)
+        if stress_old is not None and np.asarray(stress_old).shape[0] > row_k:
+            print(f"  stressold[{row_k}] = {np.asarray(stress_old)[row_k]}", flush=True)
+        if state_old is not None and np.asarray(state_old).shape[0] > row_k:
+            print(f"  stateold[{row_k}]  = {np.asarray(state_old)[row_k]}", flush=True)
+        if density is not None and np.asarray(density).size > row_k:
+            print(f"  density[{row_k}]   = {np.asarray(density).ravel()[row_k]}", flush=True)
+
         raise VUMATMaterialError(
-            f"[ABORT][vumat_material] Non-finite (NaN/Inf) entries in {target} "
+            f"[ABORT][vumat_material] Non-finite (NaN/Inf) entries in {target_name} "
             f"at step={step}, t={t:.3e} s. "
             "Suggestion: reduce time step / CFL, verify VUMAT subroutine parameters "
             "and strain increments, or inspect severely distorted elements."

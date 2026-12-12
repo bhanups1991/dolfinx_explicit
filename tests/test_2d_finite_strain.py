@@ -8,6 +8,7 @@ Tests conducted:
   4. test_finite_strain_hydrostatic_compression   -- 30% equibiaxial plane-strain symmetry and PK1 tractions.
   5. test_finite_strain_simple_shear              -- Finite shear (gamma=0.5) Green-Naghdi push-forward & PK1.
   6. test_finite_strain_cyclic_loading_dissipation -- Non-negative plastic work and spring-back residual stress.
+  7. test_finite_strain_prestrained_rotation_objectivity -- Spatial Cauchy objectivity over 0..180 deg rotation.
 """
 
 import numpy as np
@@ -144,6 +145,8 @@ def test_finite_strain_large_uniaxial_compression(foam_material):
 
     # Top edge length shrinks to F11 -> total y-force equals F11 * sig_yy
     assert np.isclose(np.sum(f_arr[top_nodes, 1]), F11 * sig_yy, rtol=1e-6)
+    
+    assert sig_xx < 0.0
 
 
 def test_finite_strain_uniaxial_tension(foam_material):
@@ -240,6 +243,7 @@ def test_finite_strain_hydrostatic_compression(foam_material):
 
     assert np.isclose(np.sum(f_arr[right_nodes, 0]), F_diag * sig_xx, rtol=1e-6)
     assert np.isclose(np.sum(f_arr[top_nodes, 1]), F_diag * sig_yy, rtol=1e-6)
+    assert sig_xx < 0.0
 
 
 def test_finite_strain_simple_shear(foam_material):
@@ -291,6 +295,7 @@ def test_finite_strain_simple_shear(foam_material):
     assert np.isclose(
         np.sum(f_arr[right_nodes, 1]), sig_xy - gamma_max * sig_yy, rtol=1e-6
     )
+    assert abs(sig_xy) > 0.0
 
 
 def test_finite_strain_cyclic_loading_dissipation(foam_material):
@@ -349,3 +354,39 @@ def test_finite_strain_cyclic_loading_dissipation(foam_material):
     # --- 3. Passing criteria: permanent compaction induces tensile residual stress ---
     sig_xx_final = float(np.mean(constitutive_state["stress"][:, :, 0]))
     assert sig_xx_final > 0.0
+
+def test_finite_strain_prestrained_rotation_objectivity(foam_material):
+    """
+    Verify spatial Cauchy stress frame indifference sigma(theta) = R(theta) * sigma_0 * R(theta)^T
+    for an anisotropic pre-strained Q1 element rotated through theta in [0, 180] deg.
+    """
+    fields, assembler, u, constitutive_state = _build_single_element_assembler(foam_material)
+    dt = 1.0e-6
+
+    # --- 1. Apply small elastic uniaxial pre-strain (anisotropic stress state) ---
+    eps0 = 1.0e-4
+    F0 = np.array([[1.0 + eps0, 0.0], [0.0, 1.0]], dtype=np.float64)
+    u.interpolate(lambda x: np.vstack((eps0 * x[0], np.zeros_like(x[1]))))
+    assembler.update_stress_with_vumat(
+        dt=dt, constitutive_state=constitutive_state, steptime=dt, totaltime=dt
+    )
+    sig0 = assembler.sigma_dg.x.array[:4].reshape(2, 2).copy()
+    sig0_norm = float(np.max(np.abs(sig0)))
+    assert sig0_norm > 0.0
+    assert abs(sig0[0, 0] - sig0[1, 1]) > 0.0
+
+    # --- 2. Superimpose rigid-body rotations through 180 deg in 15 deg steps ---
+    for idx, deg in enumerate(range(15, 181, 15), start=2):
+        th = np.deg2rad(float(deg))
+        c, s = np.cos(th), np.sin(th)
+        R = np.array([[c, -s], [s, c]], dtype=np.float64)
+        A = R @ F0 - np.eye(2)
+        u.interpolate(
+            lambda x, A=A: np.vstack((A[0, 0] * x[0] + A[0, 1] * x[1], A[1, 0] * x[0] + A[1, 1] * x[1]))
+        )
+        assembler.update_stress_with_vumat(
+            dt=dt, constitutive_state=constitutive_state, steptime=idx * dt, totaltime=idx * dt
+        )
+        sig_num = assembler.sigma_dg.x.array[:4].reshape(2, 2)
+        sig_exact = R @ sig0 @ R.T
+        assert np.allclose(sig_num, sig_exact, rtol=1e-12, atol=1.0e-13 * assembler.material.E)

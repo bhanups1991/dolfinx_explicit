@@ -1,0 +1,47 @@
+(fenics) bhanu@localmachine:~/Work/dolfinx_explicit$ OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 PYTHONUNBUFFERED=1 pytest -v tests/
+================================================================== test session starts ===================================================================
+platform linux -- Python 3.10.19, pytest-9.1.1, pluggy-1.6.0 -- /home/bhanu/miniconda3/envs/fenics/bin/python
+cachedir: .pytest_cache
+rootdir: /home/bhanu/Work/dolfinx_explicit
+configfile: pyproject.toml
+collected 37 items                                                                                                                                       
+
+tests/test_2d_finite_strain.py::test_finite_strain_rigid_body_rotation PASSED                                                                      [  2%]
+tests/test_2d_finite_strain.py::test_finite_strain_large_uniaxial_compression PASSED                                                               [  5%]
+tests/test_2d_finite_strain.py::test_finite_strain_uniaxial_tension PASSED                                                                         [  8%]
+tests/test_2d_finite_strain.py::test_finite_strain_hydrostatic_compression PASSED                                                                  [ 10%]
+tests/test_2d_finite_strain.py::test_finite_strain_simple_shear PASSED                                                                             [ 13%]
+tests/test_2d_finite_strain.py::test_finite_strain_cyclic_loading_dissipation PASSED                                                               [ 16%]
+tests/test_2d_finite_strain.py::test_finite_strain_prestrained_rotation_objectivity PASSED                                                         [ 18%]
+tests/test_2d_small_strain.py::test_small_strain_single_element_uniaxial_elastic PASSED                                                            [ 21%]
+tests/test_3d_finite_strain.py::test_3d_kinematics_polar_and_objectivity PASSED                                                                    [ 24%]
+tests/test_3d_finite_strain.py::test_3d_hex8_single_element_uniaxial_compression PASSED                                                            [ 27%]
+tests/test_3d_finite_strain.py::test_3d_tet4_uniaxial_compression PASSED                                                                           [ 29%]
+tests/test_3d_finite_strain.py::test_3d_hex8_rigid_body_rotation PASSED                                                                            [ 32%]
+tests/test_energy_conservation.py::test_3d_discrete_energy_conservation PASSED                                                                     [ 35%]
+tests/test_guardrails_and_jaumann.py::test_preflight_checks_errors_and_warnings PASSED                                                             [ 37%]
+tests/test_guardrails_and_jaumann.py::test_runtime_instability_and_vumat_output_checks PASSED                                                      [ 40%]
+tests/test_guardrails_and_jaumann.py::test_jaumann_rigid_body_rotation_objectivity PASSED                                                          [ 43%]
+tests/test_guardrails_and_jaumann.py::test_explicit_driver_jaumann_stress_rate_wiring PASSED                                                       [ 45%]
+tests/test_guardrails_and_jaumann.py::test_element_inversion_abort_on_nonpositive_jacobian PASSED                                                  [ 48%]
+tests/test_guardrails_and_jaumann.py::test_characteristic_lengths_anisotropic_hex8_and_tet4 PASSED                                                 [ 51%]
+tests/test_guardrails_and_jaumann.py::test_jaumann_mpi_invariance_1_vs_2_ranks PASSED                                                              [ 54%]
+tests/test_kinematics.py::test_polar_decomposition_exact PASSED                                                                                    [ 56%]
+tests/test_kinematics.py::test_objectivity_large_rigid_rotation PASSED                                                                             [ 59%]
+tests/test_kinematics.py::test_pk1_uniaxial_compression PASSED                                                                                     [ 62%]
+tests/test_mpi_invariance.py::test_mpi_vs_serial_invariance PASSED                                                                                 [ 64%]
+tests/test_simulation_smoke.py::test_explicit_simulation_end_to_end_smoke[False] PASSED                                                            [ 67%]
+tests/test_simulation_smoke.py::test_explicit_simulation_end_to_end_smoke[True] PASSED                                                             [ 70%]
+tests/test_solver_features_regression.py::test_f_bar_constant_jacobian PASSED                                                                      [ 72%]
+tests/test_solver_features_regression.py::test_bulk_viscosity_dissipative_and_pure_state PASSED                                                    [ 75%]
+tests/test_solver_features_regression.py::test_vumat_jc_adiabatic_heating PASSED                                                                   [ 78%]
+tests/test_vumat_df.py::test_vumat_df_pure_shear_elastic PASSED                                                                                    [ 81%]
+tests/test_vumat_df.py::test_vumat_df_openmp_chunking_invariance PASSED                                                                            [ 83%]
+tests/test_vumat_df_robustness.py::test_vumat_df_shear_energy_and_readonly PASSED                                                                  [ 86%]
+tests/test_vumat_df_robustness.py::test_vumat_df_yield_surface_alpha_coupling PASSED                                                               [ 89%]
+tests/test_vumat_df_robustness.py::test_vumat_df_peric_rate_sensitivity PASSED                                                                     [ 91%]
+tests/test_vumat_df_robustness.py::test_vumat_df_deep_densification_convergence PASSED                                                             [ 94%]
+tests/test_vumat_jc.py::test_vumat_jc_3d_hex8_uniaxial_plasticity PASSED                                                                           [ 97%]
+tests/test_vumat_jc.py::test_openmp_chunking_invariance_jc PASSED                                                                                  [100%]
+
+=================================================================== 37 passed in 7.31s ===================================================================

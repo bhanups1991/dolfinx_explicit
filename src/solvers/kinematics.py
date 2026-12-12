@@ -87,13 +87,11 @@ def check_jacobian_validity(
     # Broadcast first offending rank's message so rank 0 always prints a complete diagnostic
     origin = comm.allreduce(comm.rank if local_bad else comm.size, op=MPI.MIN)
     detail = comm.bcast(msg_parts[-1] if comm.rank == origin else "", root=origin)
-    if comm.rank == 0:
-        raise ElementInversionError(
-            f"{msg_parts[0]} {detail} "
-            "Suggestion: reduce CFL (e.g., 0.3-0.5), enable/increase bulk viscosity, "
-            "or inspect high-distortion cells/boundary conditions."
-        )
-    comm.Barrier()
+    raise ElementInversionError(
+        f"{msg_parts[0]} {detail} "
+        "Suggestion: reduce CFL (e.g., 0.3-0.5), enable/increase bulk viscosity, "
+        "or inspect high-distortion cells/boundary conditions."
+    )
 
 def polar_decomposition_2d(F: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
@@ -253,15 +251,20 @@ def corotational_to_pk1_2d(
     sigma_spatial[..., 1] = sig12
     sigma_spatial[..., 2] = sig12
     sigma_spatial[..., 3] = sig22
-
-    # J * F^{-T} for 2x2: [[F22, -F21], [-F12, F11]]
+    
+    # P = J_new * sigma @ F_new^{-T}; for 2x2, det(F_new) * F_new^{-T} = [[F22, -F21], [-F12, F11]]
     F11, F12, F21, F22 = F_new[..., 0], F_new[..., 1], F_new[..., 2], F_new[..., 3]
 
+    # Post-v0.10.0 fix: apply scale = J_new / det(F_new) to the 2x2 cofactor
+    # [[F22, -F21], [-F12, F11]] so 2D matches 3D P = J_new * sigma @ F_new^{-T}
+    # identically (previously 2D ignored J_new; scale == 1 when J_new == det(F_new)).
+    scale = J_new / (F11 * F22 - F12 * F21)
+
     P = np.empty_like(F_new)
-    P[..., 0] = sig11 * F22 - sig12 * F12
-    P[..., 1] = -sig11 * F21 + sig12 * F11
-    P[..., 2] = sig12 * F22 - sig22 * F12
-    P[..., 3] = -sig12 * F21 + sig22 * F11
+    P[..., 0] = scale * (sig11 * F22 - sig12 * F12)
+    P[..., 1] = scale * (-sig11 * F21 + sig12 * F11)
+    P[..., 2] = scale * (sig12 * F22 - sig22 * F12)
+    P[..., 3] = scale * (-sig12 * F21 + sig22 * F11)
     return P, sigma_spatial
 
 

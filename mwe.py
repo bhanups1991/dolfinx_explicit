@@ -18,9 +18,9 @@ mat = MaterialConfig(rho=8960.0, E=124.0e9, nu=0.34)
 model = VUMATMaterialModel(
     material=mat,
     lib_path="src/materials/libvumat_jc.so",
-    props=[124e9, 0.34, 90e6, 292e6, 0.31, 0.025,
-           1.09, 293.0, 1356.0, 383.0, 0.9],
-    nstatev=3,
+    props=[124e9, 0.34, 90e6, 292e6, 0.31, 0.025, 1.0,       # np.array([E, nu, A, B, n, C, epsdot0,\
+           1.09, 293.0, 1356.0, mat.rho*383.0, 0.9],         # m, T_ref, T_melt, material.rho * cp, chi]
+    nstatev = 3,
     ndim=3,
 )
 
@@ -34,7 +34,7 @@ sim = ExplicitDynamicsSolver(
 )
 
 # 3. Run explicit time integration (adaptive CFL; pass dt=... for fixed step)
-u, history = sim.run(t_end=40.0e-6, cfl=0.5)
+u, history = sim.run(t_end=40.0e-6, cfl=0.1)
 if comm.rank == 0:
     h = history[-1]
     print(f"t={h['t']*1e6:.1f} us | KE={h['KE']:.2f} J | "

@@ -628,18 +628,6 @@ class ExplicitSimulation:
             if self.output_cfg.plot_xt:
                 self.xt_plotter.save_xt_data()
                 self.xt_plotter.plot_xt()
-
-        # Collective close for VTKFile (must be called on all ranks)
-        if hasattr(self, "vtk_file") and self.vtk_file:
-            self.vtk_file.close()
-            if comm.rank == 0:
-                print("Closed VTK field output file successfully.")
-
-        if self.profiler is not None:
-            self.profiler.disable()
-            stats = pstats.Stats(self.profiler).sort_stats("cumtime")
-            stats.print_stats(20)
-
             
             # --------------------------------------------------------------
             # Save distal-end transmitted normal force history.

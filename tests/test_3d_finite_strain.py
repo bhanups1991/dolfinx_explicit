@@ -39,10 +39,11 @@ def test_3d_kinematics_polar_and_objectivity():
 
     Method: Constructs arbitrary 3D Rodrigues rotations F_old = R_1 and F_new = R_2,
     recovers (R, U, J), evaluates incremental co-rotational strain, and pulls back
-    a hydrostatic co-rotational stress state.
+    an anisotropic co-rotational stress state under finite stretch + rotation F = R_2 * U.
     Passing criteria: R = R_2, U = I, J = 1, lambda_min = 1, and |deps| < 1e-13;
-    spatial stress sigma = p*I and PK1 stress P = p*R_2 within atol=1e-12.
+    spatial stress sigma = R_2 * s_hat * R_2^T and PK1 P = J * sigma * F^(-T) within 1e-12.
     """
+    
     # --- 1. Polar decomposition of pure 3D rotation ---
     axis = np.array([1.0, 2.0, -1.5])
     R1 = _rotation_matrix_3d(axis, 0.7)
@@ -61,12 +62,22 @@ def test_3d_kinematics_polar_and_objectivity():
     deps = corotational_strain_increment(F_old, F_new, dim=3)
     assert np.allclose(deps, 0.0, atol=1e-13)
 
-    # --- 3. PK1 pull-back P = J * sigma * F^(-T) ---
-    p = -10.0
-    s_hat = np.array([[p, p, p, 0.0, 0.0, 0.0]])
-    P, sigma = corotational_to_pk1(s_hat, F_new, R_rec, J_rec, dim=3)
-    assert np.allclose(sigma.reshape(3, 3), p * np.eye(3), atol=1e-12)
-    assert np.allclose(P.reshape(3, 3), p * R2, atol=1e-12)
+    # --- 3. Anisotropic 3D stress push-forward & PK1 pull-back P = J * sigma * F^(-T) ---
+    s_hat = np.array([[120.0, -45.0, 30.0, 25.0, -15.0, 18.0]], dtype=np.float64)
+    s_mat = np.array(
+        [[120.0, 25.0, 18.0], [25.0, -45.0, -15.0], [18.0, -15.0, 30.0]], dtype=np.float64
+    )
+    U_def = np.array(
+        [[0.8, 0.05, -0.02], [0.05, 1.15, 0.03], [-0.02, 0.03, 0.95]], dtype=np.float64
+    )
+    F_def = (R2 @ U_def).reshape(1, 1, 9)
+    R_def, _, J_def = polar_decomposition(F_def, dim=3)
+    P, sigma = corotational_to_pk1(s_hat, F_def, R_def, J_def, dim=3)
+
+    sigma_exact = R2 @ s_mat @ R2.T
+    P_exact = J_def.item() * (sigma_exact @ np.linalg.inv(R2 @ U_def).T)
+    assert np.allclose(sigma.reshape(3, 3), sigma_exact, rtol=1e-12, atol=1e-12)
+    assert np.allclose(P.reshape(3, 3), P_exact, rtol=1e-12, atol=1e-12)
 
 
 def test_3d_hex8_single_element_uniaxial_compression(foam_material):
@@ -128,6 +139,7 @@ def test_3d_hex8_single_element_uniaxial_compression(foam_material):
     assert ie > 0.0
     assert pd > 0.0
     assert np.isclose(assembler.lambda_min_local, 0.5, atol=1e-12)
+    _assert_3d_uniaxial_pk1_balance(fields, assembler, state, F11=0.5)
 
 
 def test_3d_tet4_uniaxial_compression(foam_material):
@@ -186,6 +198,8 @@ def test_3d_tet4_uniaxial_compression(foam_material):
     assert ie > 0.0
     assert pd > 0.0
     assert np.isclose(assembler.lambda_min_local, 0.7, atol=1e-12)
+    _assert_3d_uniaxial_pk1_balance(fields, assembler, state, F11=0.7)
+    
 
 
 def test_3d_hex8_rigid_body_rotation(foam_material):
@@ -250,3 +264,32 @@ def test_3d_hex8_rigid_body_rotation(foam_material):
     assert np.max(np.abs(state["stress"])) < 1e-12 * material.E
     assert np.max(np.abs(assembler.f_int.array)) < 1e-12 * material.E
     assert np.isclose(assembler.lambda_min_local, 1.0, atol=1e-12)
+
+
+def _assert_3d_uniaxial_pk1_balance(fields, assembler, state, F11: float):
+    """Verify global self-equilibrium and exact 3D PK1 face forces on [0, 1]^3."""
+    f_int = assembler.assemble_internal_force()
+    f_arr = f_int.array.reshape(-1, 3)
+
+    s_xx = float(np.mean(state["stress"][:, :, 0]))
+    s_yy = float(np.mean(state["stress"][:, :, 1]))
+    s_zz = float(np.mean(state["stress"][:, :, 2]))
+    s_shr = state["stress"][:, :, 3:6]
+
+    # Non-zero compressive stress, transverse isotropy, and zero shear
+    assert s_xx < -1.0e5
+    assert np.isclose(s_yy, s_zz, rtol=1e-12)
+    assert np.allclose(s_shr, 0.0, atol=1e-6)
+
+    # Global nodal self-equilibrium
+    assert np.allclose(np.sum(f_arr, axis=0), 0.0, atol=1e-6)
+
+    # Deformed-area PK1 face tractions on X=1 (A=1), Y=1 (A=F11), Z=1 (A=F11)
+    coords = fields.V.tabulate_dof_coordinates()
+    x1 = np.isclose(coords[:, 0], 1.0)
+    y1 = np.isclose(coords[:, 1], 1.0)
+    z1 = np.isclose(coords[:, 2], 1.0)
+
+    assert np.isclose(np.sum(f_arr[x1, 0]), s_xx * 1.0, rtol=1e-6)
+    assert np.isclose(np.sum(f_arr[y1, 1]), F11 * s_yy, rtol=1e-6)
+    assert np.isclose(np.sum(f_arr[z1, 2]), F11 * s_zz, rtol=1e-6)

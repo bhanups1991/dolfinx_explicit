@@ -120,22 +120,22 @@ def test_vumat_df_yield_surface_alpha_coupling():
 
     Method: Evaluates analytical hydrostatic yield pressure p_y = Y0 / (alpha * sqrt(A8))
     and pure-shear yield stress tau_y = Y0 / sqrt(3 * A8), bracketing each threshold with
-    elastic (0.98x) and plastic (1.02x) trial strain increments.
-    Passing criteria: Plastic multiplier DG == 0.0 at 0.98x yield and DG > 0.0 at 1.02x yield
+    elastic (0.999x) and plastic (1.001x) trial strain increments.
+    Passing criteria: Plastic multiplier DG == 0.0 at 0.999x yield and DG > 0.0 at 1.001x yield
     for both pure hydrostatic compression and pure shear.
     """
     # --- 1. Compute analytical hydrostatic and shear yield thresholds ---
     rho, E, nu, alpha, Y0 = 270.0, 300.0e6, 0.25, 2.12, 2.5e6
-    model = _make_df_model(rho=rho, E=E, nu=nu, alpha=alpha, beta=alpha, var_a=Y0)
-
+    model = _make_df_model(rho=rho, E=E, nu=nu, alpha=alpha, beta=alpha, var_a=Y0, var_p=1.5)
+    
     A8 = 1.0 / (1.0 + alpha**2 / 9.0)
     p_y = Y0 / (alpha * np.sqrt(A8))
     tau_y = Y0 / np.sqrt(3.0 * A8)
     K_bulk = E / (3.0 * (1.0 - 2.0 * nu))
     two_g = E / (1.0 + nu)
 
-    # --- 2. Bracket pure hydrostatic yield threshold (0.98 vs 1.02) ---
-    for factor, expect_plastic in [(0.98, False), (1.02, True)]:
+    # --- 2. Bracket pure hydrostatic yield threshold (0.999 vs 1.001) ---
+    for factor, expect_plastic in [(0.999, False), (1.001, True)]:
         eps_v = -factor * p_y / (3.0 * K_bulk)
         s_inc = np.array([eps_v, eps_v, eps_v, 0.0, 0.0, 0.0])
         _, st, _, _ = _step_single(
@@ -145,8 +145,8 @@ def test_vumat_df_yield_surface_alpha_coupling():
         )
         assert bool(st[0, 2] > 0.0) is expect_plastic
 
-    # --- 3. Bracket pure shear yield threshold (0.98 vs 1.02) ---
-    for factor, expect_plastic in [(0.98, False), (1.02, True)]:
+    # --- 3. Bracket pure shear yield threshold (0.999 vs 1.001) ---
+    for factor, expect_plastic in [(0.999, False), (1.001, True)]:
         eps_12 = factor * tau_y / two_g
         s_inc = np.array([0.0, 0.0, 0.0, eps_12, 0.0, 0.0])
         _, st, _, _ = _step_single(
@@ -198,12 +198,13 @@ def test_vumat_df_deep_densification_convergence():
     """
     Verify Newton-Raphson convergence and state monotonicity during deep foam densification.
 
-    Method: Drives a 3D Gauss point to 70% total compressive strain (140 increments of
-    d_eps_11 = -0.005 at dt = 1 us) deep into the exponential compaction hardening regime.
+    Method: Drives a 3D Gauss point to 70% nominal compaction (lambda = 0.30, true logarithmic
+    strain ln(0.30) over 241 uniform increments at dt = 1 us) deep into the compaction regime.
     Passing criteria: All stress and STATEV entries remain finite at every step, equivalent
-    plastic strain STATEV(4) increases monotonically past 0.5, axial stress remains compressive
+    plastic strain STATEV(4) increases monotonically past 0.9, axial stress remains compressive
     (stress[0] < 0), and Newton iterations STATEV(23) remain strictly below 100 on all steps.
     """
+    
     # --- 1. Initialize 3D Gauss point and compaction trajectory ---
     rho, E, nu = 270.0, 300.0e6, 0.25
     model = _make_df_model(rho=rho, E=E, nu=nu)
@@ -211,11 +212,12 @@ def test_vumat_df_deep_densification_convergence():
     stress = np.zeros(6)
     state = np.zeros(model.nstatev)
     e_int, e_inel = 0.0, 0.0
-    s_inc = np.array([-0.005, 0.0, 0.0, 0.0, 0.0, 0.0])
+    n_steps = 241  # sum(d_eps_11) = ln(0.30) -> lambda = 0.30 (true 70% nominal compaction)
+    d_eps_11 = np.log(0.30) / n_steps
+    s_inc = np.array([d_eps_11, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
 
-    # --- 2. Advance 140 increments (70% compressive strain) ---
     prev_eq_plas = 0.0
-    for _ in range(140):  # 70% total compressive strain
+    for _ in range(n_steps):
         stress_a, state_a, e_int_a, e_inel_a = _step_single(
             model, s_inc, dt=1.0e-6, stress_old=stress, state_old=state,
             enerintern_old=e_int, enerinelas_old=e_inel, density=rho,
@@ -229,6 +231,6 @@ def test_vumat_df_deep_densification_convergence():
         assert state[22] < 100
         prev_eq_plas = state[3]
 
-    # --- 3. Passing criteria: deep plastic compaction with compressive axial stress ---
-    assert prev_eq_plas > 0.5
+    assert np.isclose(np.exp(n_steps * d_eps_11), 0.30, rtol=1e-14)
+    assert prev_eq_plas > 0.9
     assert stress[0] < 0.0

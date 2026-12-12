@@ -59,7 +59,6 @@ def test_explicit_simulation_end_to_end_smoke(tmp_path, finite_strain, foam_mate
         output_cfg=output_cfg,
         solver_cfg=solver_cfg,
     )
-    sim.setup()
     sim.run()
 
     # --- 3. Passing criteria: finite fields, non-trivial motion, non-negative energy ---

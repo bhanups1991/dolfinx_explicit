@@ -27,7 +27,6 @@ _DF_PROPS = np.array(
     dtype=np.float64,
 )
 
-
 def test_vumat_df_pure_shear_elastic():
     """
     Verify elastic shear stiffness and specific internal energy in vumat_df.f.
@@ -35,7 +34,7 @@ def test_vumat_df_pure_shear_elastic():
     Method: Evaluates a single quadrature point (nblock=1) subjected to pure tensorial
     shear increment gamma_xy = 1e-5 via vumat_update_block(..., cmname="AL_FOAM").
     Passing criteria: stress_new[0, 3] == 2 * G * gamma_xy and
-    energy_new[0] == (2 * G * gamma_xy^2) / rho within rtol=1e-5.
+    energy_new[0] == (2 * G * gamma_xy^2) / rho within rtol=1e-12.
     """
     # --- 1. Construct pure tensorial shear increment ---
     gamma_xy = 1.0e-5
@@ -60,41 +59,62 @@ def test_vumat_df_pure_shear_elastic():
     tau_expected = 2.0 * G * gamma_xy
     energy_specific_expected = (2.0 * G * gamma_xy**2) / _DF_RHO
 
-    assert np.isclose(stress_new[0, 3], tau_expected, rtol=1e-5)
-    assert np.isclose(energy_new[0], energy_specific_expected, rtol=1e-5)
-
+    assert np.isclose(stress_new[0, 3], tau_expected, rtol=1e-12)
+    assert np.isclose(energy_new[0], energy_specific_expected, rtol=1e-12)
 
 def test_vumat_df_openmp_chunking_invariance():
     """
-    Verify OpenMP chunking invariance (nblock=512 > 128 vs. nblock=1) for vumat_df.f.
+    Verify OpenMP chunking invariance (nblock=512 > 128 vs. serial nblock=1) for vumat_df.f.
 
-    Method: Evaluates 512 identical elastoplastic quadrature points in parallel OpenMP
-    chunks via vumat_pywrap.f90 and compares every entry against a single-point call.
-    Passing criteria: Bit-for-bit identical results (atol=0.0, rtol=0.0) across stress,
-    all 24 state variables (STATEV), specific internal energy, and inelastic energy.
+    Method: Evaluates 512 distinct quadrature points spanning both elastic and viscoplastic
+    compaction states in parallel OpenMP chunks via vumat_pywrap.f90, comparing every point
+    against an independent single-point (nblock=1) evaluation.
+    Passing criteria: Non-trivial mixed elastic/plastic response and bit-for-bit identical
+    results (atol=0.0, rtol=0.0) across stress, all 24 state variables, internal energy,
+    and inelastic energy.
     """
-    # --- 1. Prepare 512 identical elastoplastic quadrature points ---
+    # --- 1. Prepare 512 distinct quadrature points spanning elastic and plastic states ---
     nblock = 512
-    deps = np.tile(np.array([-5e-3, 0.0, 0.0, 1e-3, 0.0, 0.0]), (nblock, 1))
+    rng = np.random.default_rng(42)
+    deps = np.column_stack(
+        (
+            rng.uniform(-0.06, -0.01, size=nblock),
+            rng.uniform(-0.005, 0.002, size=nblock),
+            rng.uniform(-0.005, 0.002, size=nblock),
+            rng.uniform(-0.005, 0.005, size=nblock),
+            rng.uniform(-0.002, 0.002, size=nblock),
+            rng.uniform(-0.002, 0.002, size=nblock),
+        )
+    )
     s_old = np.zeros((nblock, 6), dtype=np.float64)
     sdv_old = np.zeros((nblock, _DF_NSTATEV), dtype=np.float64)
     e_old = np.zeros(nblock, dtype=np.float64)
     rho = np.full(nblock, _DF_RHO, dtype=np.float64)
 
-    # --- 2. Execute chunked parallel path (nblock=512) vs. single-point path (nblock=1) ---
+    # --- 2. Execute chunked parallel path (nblock=512) vs. point-by-point serial path ---
     s_chunked, sdv_chunked, ie_chunked, pd_chunked = vumat_update_block(
         props=_DF_PROPS, straininc=deps, stressold=s_old, stateold=sdv_old,
         enerinternold=e_old, enerinelasold=e_old, density=rho, dt=1e-6,
         cmname="AL_FOAM",
     )
-    s_ref, sdv_ref, ie_ref, pd_ref = vumat_update_block(
-        props=_DF_PROPS, straininc=deps[:1], stressold=s_old[:1], stateold=sdv_old[:1],
-        enerinternold=e_old[:1], enerinelasold=e_old[:1], density=rho[:1], dt=1e-6,
-        cmname="AL_FOAM",
-    )
 
-    # --- 3. Passing criteria: exact bit-for-bit determinism across threads ---
-    assert np.allclose(s_chunked, s_ref[0], atol=0.0, rtol=0.0)
-    assert np.allclose(sdv_chunked, sdv_ref[0], atol=0.0, rtol=0.0)
-    assert np.allclose(ie_chunked, ie_ref[0], atol=0.0, rtol=0.0)
-    assert np.allclose(pd_chunked, pd_ref[0], atol=0.0, rtol=0.0)
+    s_ref = np.empty_like(s_chunked)
+    sdv_ref = np.empty_like(sdv_chunked)
+    ie_ref = np.empty_like(ie_chunked)
+    pd_ref = np.empty_like(pd_chunked)
+    for i in range(nblock):
+        s_i, sdv_i, ie_i, pd_i = vumat_update_block(
+            props=_DF_PROPS, straininc=deps[i:i + 1], stressold=s_old[i:i + 1],
+            stateold=sdv_old[i:i + 1], enerinternold=e_old[i:i + 1],
+            enerinelasold=e_old[i:i + 1], density=rho[i:i + 1], dt=1e-6,
+            cmname="AL_FOAM",
+        )
+        s_ref[i], sdv_ref[i], ie_ref[i], pd_ref[i] = s_i[0], sdv_i[0], ie_i[0], pd_i[0]
+
+    # --- 3. Passing criteria: mixed elastic/plastic response and bit-for-bit parity ---
+    assert np.any(pd_chunked > 0.0) and np.any(pd_chunked == 0.0)
+    assert np.std(s_chunked[:, 0]) > 0.0
+    assert np.allclose(s_chunked, s_ref, atol=0.0, rtol=0.0)
+    assert np.allclose(sdv_chunked, sdv_ref, atol=0.0, rtol=0.0)
+    assert np.allclose(ie_chunked, ie_ref, atol=0.0, rtol=0.0)
+    assert np.allclose(pd_chunked, pd_ref, atol=0.0, rtol=0.0)

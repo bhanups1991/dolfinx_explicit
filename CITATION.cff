@@ -2,8 +2,8 @@ cff-version: 1.2.0
 message: "If you use dolfinx_explicit in your research, please cite this software and the accompanying manuscript."
 type: software
 title: "dolfinx_explicit: An Open-Source 3D Explicit Finite-Strain Solver in DOLFINx with an Abaqus-Compatible VUMAT Bridge"
-version: "0.10.0"
-date-released: "2026-12-09"
+version: "0.10.1"
+date-released: "2026-12-12"
 license: MIT
 repository-code: "https://github.com/bhanups1991/dolfinx_explicit"
 url: "https://sites.google.com/view/bpsharmaiitb"

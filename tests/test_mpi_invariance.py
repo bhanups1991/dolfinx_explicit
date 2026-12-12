@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import sys
 import pytest
-
+import numpy as np
 
 import os
 from pathlib import Path
@@ -43,13 +43,14 @@ def test_mpi_vs_serial_invariance():
 
     Method: Runs run_3d_elastic_bar_explicit(..., n_steps=60) via subprocess under
     mpirun -n 1 and mpirun -n 2, comparing MPI-reduced energies and displacement norm.
-    Passing criteria: |X_serial - X_mpi2| <= 1e-12 * max(1.0, |X_serial|) for ke0, ke,
-    ie, and u_l2 (skipped automatically if mpirun is not installed).
+    Passing criteria: Strictly positive state (ke0, ke, ie, u_l2 > 0) and relative
+    parity |X_serial - X_mpi2| / |X_serial| <= 1e-12 (rtol=1e-12, atol=0.0).
     """
     res_1 = _run_mpi_case(1)
     res_2 = _run_mpi_case(2)
 
     for key in ("ke0", "ke", "ie", "u_l2"):
-        assert abs(res_1[key] - res_2[key]) <= 1e-12 * max(1.0, abs(res_1[key])), (
+        assert res_1[key] > 0.0, f"Expected non-zero {key}, got {res_1[key]}"
+        assert np.isclose(res_1[key], res_2[key], rtol=1e-12, atol=0.0), (
             f"MPI mismatch on {key}: serial={res_1[key]}, mpi2={res_2[key]}"
         )

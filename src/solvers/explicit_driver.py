@@ -155,11 +155,10 @@ def run_preflight_checks(
             print(w)
 
     if any_error:
-        first_err = errors_list[0] if errors_list else "[ABORT][preflight] Pre-flight validation failed."
-        err_msg = comm.bcast(first_err if comm.rank == 0 else "", root=0)
-        if comm.rank == 0:
-            raise ValueError(err_msg)
-        comm.Barrier()
+        origin = int(comm.allreduce(comm.rank if errors_list else comm.size, op=MPI.MIN))
+        first_err = errors_list[0] if (comm.rank == origin and errors_list) else ""
+        err_msg = comm.bcast(first_err, root=origin) if origin < comm.size else "[ABORT][preflight] Pre-flight validation failed."
+        raise ValueError(err_msg)
 
 
 def check_runtime_instability(
@@ -227,15 +226,15 @@ def check_runtime_instability(
         )
         ke_str = f"{ke:.3e}" if ke is not None else "n/a"
         ie_str = f"{ie:.3e}" if ie is not None else "n/a"
-        if comm.rank == 0:
-            loc_suffix = f" at {loc_str}" if loc_str else ""
-            raise SolverInstabilityError(
-                f"[ABORT][driver] {reason} at step={step}, t={t:.3e} s "
-                f"(KE={ke_str}, IE={ie_str}){loc_suffix}. "
-                "Suggestion: lower CFL (e.g., 0.3-0.5), enable bulk viscosity, "
-                "and verify boundary conditions, loads, and mesh quality."
-            )
-        comm.Barrier()
+        loc_suffix = f" at {loc_str}" if loc_str else ""
+        err_msg = (
+            f"[ABORT][driver] {reason} at step={step}, t={t:.3e} s "
+            f"(KE={ke_str}, IE={ie_str}){loc_suffix}. "
+            "Suggestion: lower CFL (e.g., 0.3-0.5), enable bulk viscosity, "
+            "and verify boundary conditions, loads, and mesh quality."
+        )
+        err_msg = comm.bcast(err_msg if comm.rank == 0 else "", root=0)
+        raise SolverInstabilityError(err_msg)
 
     # Optional minimum stretch warning (checked only when lambda_min is supplied)
     if lambda_min is not None and np.isfinite(lambda_min):

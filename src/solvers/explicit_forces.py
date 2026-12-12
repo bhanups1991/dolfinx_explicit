@@ -499,9 +499,11 @@ class ExplicitForceAssembler:
             F_new = F_all[:num_cells, :, :].copy()
 
             # Guard against element inversion (J <= 0) on raw F before F_bar or polar decomposition
+            # det_F_raw = np.linalg.det(F_new.reshape(-1, self.dim, self.dim))
             det_F_raw = np.linalg.det(F_new.reshape(-1, self.dim, self.dim))
+            J_raw = det_F_raw.reshape(num_cells, n_qp)
             check_jacobian_validity(
-                det_F_raw,
+                J_raw,
                 domain=self.domain,
                 step=self._current_step,
                 t=totaltime,
@@ -540,9 +542,6 @@ class ExplicitForceAssembler:
 
             # Minimum principal stretch across local quadrature points for CFL scaling
             self.lambda_min_local = min_principal_stretch(U_new, self.dim)
-            
-            # Minimum principal stretch across local quadrature points for CFL scaling
-            self.lambda_min_local = min_principal_stretch(U_new, self.dim)
             if self.dim == 2:
                 u11, u12, u22 = U_new[..., 0], 0.5 * (U_new[..., 1] + U_new[..., 2]), U_new[..., 3]
                 lam_cell = np.min(0.5 * (u11 + u22) - 0.5 * np.hypot(u11 - u22, 2.0 * u12), axis=1)
@@ -556,11 +555,12 @@ class ExplicitForceAssembler:
 
             # Objective stress-rate frame and corotated strain increment dispatch
             if self.stress_rate == "jaumann":
-                # Estimate incremental velocity gradient dL ≈ (F_new - F_old) * F_old^{-1} in 3x3
+                # Midpoint incremental velocity gradient dL = (F_new - F_old) * F_mid^{-1} (Hughes & Winget, 1980)
                 F_old_3 = self._F_flat_to_3x3(F_old)
                 F_new_3 = self._F_flat_to_3x3(F_new)
+                F_mid_3 = 0.5 * (F_old_3 + F_new_3)
                 dF_3 = F_new_3 - F_old_3
-                dL_3 = np.einsum("...ij,...jk->...ik", dF_3, np.linalg.inv(F_old_3))
+                dL_3 = np.einsum("...ij,...jk->...ik", dF_3, np.linalg.inv(F_mid_3))
                 dD_3 = 0.5 * (dL_3 + np.swapaxes(dL_3, -1, -2))
                 dW_3 = 0.5 * (dL_3 - np.swapaxes(dL_3, -1, -2))
 
@@ -571,7 +571,7 @@ class ExplicitForceAssembler:
                     ).copy()
                 Q_prev = self._jaumann_Q.copy()
                 _, self._jaumann_Q = jaumann_step_rotation(dW_3, Q_prev)
-                Q_mid = 0.5 * (Q_prev + self._jaumann_Q)
+                _, Q_mid = jaumann_step_rotation(0.5 * dW_3, Q_prev)
 
                 d_eps_hat_3, active_frame_3x3 = corotate_strain_and_stress(
                     "jaumann",
@@ -675,7 +675,7 @@ class ExplicitForceAssembler:
 
             # Optional linear + quadratic bulk viscosity (excluded from VUMAT state)
             if self.bulk_viscosity and dt > 0.0:
-                rho_qp = constitutive_state["density"]
+                rho_qp = density_current            # constitutive_state["density"]
                 eps_v_dot = (
                     straininc_voigt[..., 0]
                     + straininc_voigt[..., 1]
@@ -695,7 +695,14 @@ class ExplicitForceAssembler:
                 stress_for_pk1 = stressnew_voigt
 
             F_pullback = F_raw if self.f_bar else F_new
-            J_pullback = J_bar if self.f_bar else J_new
+            
+            # Post-v0.10.0 fix (de Souza Neto et al., 1996, IJSS 33:3277-3296; 2008, Ch. 15):
+            # Pull back sigma(F_bar) with the unprojected geometry (F_raw, J_raw) so
+            # int P : grad0(v) dV == int sigma(F_bar) : grad_x(v) dv preserves Nanson's
+            # formula and the Piola identity (using J_bar introduced a J_bar/J_raw error).
+            # J_pullback = J_bar if self.f_bar else J_new            # v0.10.0: incorrect
+            J_pullback = J_raw if self.f_bar else J_new              # updated
+
 
             # If using Jaumann rate, push corotated stress to spatial frame via Q first,
             # then map to the corotational_to_pk1 interface consistently
